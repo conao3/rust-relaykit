@@ -17,22 +17,17 @@ pub fn pascal_case(kebab: &str) -> String {
         .collect()
 }
 
-fn expand_file_value(token: &str) -> Result<String> {
-    let (prefix, value) = match token.split_once('=') {
-        Some((name, value)) if name.starts_with("--") => (format!("{name}="), value),
-        _ => (String::new(), token),
-    };
-    match value.strip_prefix("file://") {
-        Some(path) => {
-            let content = fs::read_to_string(path).map_err(|error| {
+fn expand_file_value(value: &str) -> Result<Option<String>> {
+    value
+        .strip_prefix("file://")
+        .map(|path| {
+            fs::read_to_string(path).map_err(|error| {
                 parameter(format!(
                     "Error parsing parameter: Unable to load paramfile {value}: {error}"
                 ))
-            })?;
-            Ok(format!("{prefix}{content}"))
-        }
-        None => Ok(token.to_string()),
-    }
+            })
+        })
+        .transpose()
 }
 
 fn find_long<'a>(command: &'a Command, name: &str) -> Option<&'a Arg> {
@@ -53,53 +48,72 @@ fn value_range(arg: &Arg) -> ValueRange {
 
 /// Expands `file://` values and rewrites a trailing `help` on an operation into `--help`.
 pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
-    let mut argv = Vec::new();
-    for token in raw {
-        let token = token
-            .into_string()
-            .map_err(|token| parameter(format!("argument is not UTF-8: {token:?}")))?;
-        argv.push(if argv.is_empty() {
+    let mut tokens = raw
+        .into_iter()
+        .map(|token| {
             token
-        } else {
-            expand_file_value(&token)?
-        });
-    }
+                .into_string()
+                .map_err(|_| parameter("argument is not UTF-8"))
+        })
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .peekable();
+    let mut argv = tokens.next().into_iter().collect::<Vec<_>>();
 
     let mut command = root;
-    let mut path = Vec::new();
-    let mut index = 1;
-    while index < argv.len() {
-        let token = argv[index].clone();
+    let mut has_subcommand = false;
+    while let Some(token) = tokens.next() {
         if token == "--" {
+            argv.push(token);
+            argv.extend(tokens);
             break;
         }
-        if let Some(name) = token.strip_prefix("--") {
+        if let Some(long) = token.strip_prefix("--") {
+            let (name, inline) = long
+                .split_once('=')
+                .map_or((long, None), |(name, value)| (name, Some(value)));
             if let Some(arg) = find_long(command, name) {
                 let range = value_range(arg);
-                let mut taken = 0;
-                while range.takes_values()
-                    && index + 1 < argv.len()
-                    && taken < range.max_values()
-                    && !argv[index + 1].starts_with("--")
-                    && (range.min_values() > 0
-                        || arg
-                            .get_possible_values()
-                            .iter()
-                            .any(|value| value.matches(&argv[index + 1], false)))
-                {
-                    index += 1;
-                    taken += 1;
+                if range.takes_values() {
+                    if let Some(value) = inline {
+                        if let Some(expanded) = expand_file_value(value)? {
+                            argv.push(format!("--{name}={expanded}"));
+                            continue;
+                        }
+                    } else if let Some(value) = tokens.peek() {
+                        if let Some(expanded) = expand_file_value(value)? {
+                            // Keep the expanded value attached to its own option even if
+                            // the file starts with a dash or contains the word "help".
+                            argv.push(format!("--{name}={expanded}"));
+                            tokens.next();
+                            continue;
+                        }
+                        argv.push(token);
+                        for _ in 0..range.max_values() {
+                            let Some(value) = tokens.next_if(|value| {
+                                !value.starts_with("--")
+                                    && (range.min_values() > 0
+                                        || arg
+                                            .get_possible_values()
+                                            .iter()
+                                            .any(|possible| possible.matches(value, false)))
+                            }) else {
+                                break;
+                            };
+                            argv.push(value);
+                        }
+                        continue;
+                    }
                 }
             }
-        } else if !token.starts_with('-') {
-            if let Some(subcommand) = command.find_subcommand(&token) {
-                command = subcommand;
-                path.push(token);
-            } else if token == "help" && !command.has_subcommands() && !path.is_empty() {
-                argv[index] = "--help".to_string();
-            }
+        } else if let Some(subcommand) = command.find_subcommand(&token) {
+            command = subcommand;
+            has_subcommand = true;
+        } else if token == "help" && has_subcommand && !command.has_subcommands() {
+            argv.push("--help".to_owned());
+            continue;
         }
-        index += 1;
+        argv.push(token);
     }
     Ok(argv)
 }

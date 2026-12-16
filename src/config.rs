@@ -1,6 +1,6 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use std::{env, fs, path::Path};
+use std::{env, fmt, fs, path::Path};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
@@ -8,7 +8,7 @@ pub struct Config {
     pub backend: BackendConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct TelegramConfig {
     pub token: Option<String>,
     pub token_env: Option<String>,
@@ -18,40 +18,82 @@ pub struct TelegramConfig {
     pub poll_timeout_seconds: u64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct BackendConfig {
     pub url: Option<String>,
     pub command: Option<Vec<String>>,
+}
+
+impl fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramConfig").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for BackendConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BackendConfig").finish_non_exhaustive()
+    }
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)
             .with_context(|| format!("failed to read config file {}", path.display()))?;
-        toml::from_str(&content)
-            .with_context(|| format!("failed to parse TOML config {}", path.display()))
+        // TOML's diagnostic includes the original line, which can contain credentials.
+        toml::from_str(&content).map_err(|error: toml::de::Error| {
+            let location = error.span().map_or_else(String::new, |span| {
+                let line = content.as_bytes()[..span.start.min(content.len())]
+                    .iter()
+                    .filter(|&&byte| byte == b'\n')
+                    .count()
+                    + 1;
+                format!(" at line {line}")
+            });
+            anyhow::anyhow!("invalid TOML config {}{location}", path.display())
+        })
     }
 }
 
 impl TelegramConfig {
     pub fn resolve_token(&self) -> Result<String> {
-        if let Some(token) = self
+        let token = if let Some(token) = self
             .token
             .as_deref()
             .filter(|value| !value.trim().is_empty())
         {
-            return Ok(token.to_owned());
-        }
-
-        let Some(name) = self
-            .token_env
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-        else {
-            bail!("telegram token is missing; set telegram.token or telegram.token_env");
+            token.to_owned()
+        } else {
+            let Some(name) = self
+                .token_env
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            else {
+                bail!("telegram token is missing; set telegram.token or telegram.token_env");
+            };
+            ensure!(
+                !name.contains(['=', '\0']),
+                "telegram.token_env is not a valid environment variable name"
+            );
+            env::var(name).map_err(|error| match error {
+                env::VarError::NotPresent => {
+                    anyhow::anyhow!("telegram.token_env refers to an unset environment variable")
+                }
+                env::VarError::NotUnicode(_) => {
+                    anyhow::anyhow!("telegram.token_env refers to an environment variable that is not valid UTF-8")
+                }
+            })?
         };
 
-        env::var(name).with_context(|| format!("environment variable {name} is not set"))
+        // Tokens are embedded as one URL path segment; reject characters that can alter it.
+        ensure!(
+            !token.is_empty()
+                && token
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'_' | b'-')),
+            "Telegram token is empty or contains invalid characters"
+        );
+        Ok(token)
     }
 
     pub fn chat_allowed(&self, chat_id: &str) -> bool {

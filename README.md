@@ -67,7 +67,7 @@ token_env = "TELEGRAM_BOT_TOKEN"
 command = ["python3", "agent.py"]
 ```
 
-RelayKit writes one normalized event JSON object plus a newline to the backend process stdin. The backend writes one reply batch JSON object plus a newline to stdout.
+RelayKit starts one backend process per event, writes one normalized JSON object plus a newline to stdin, then closes stdin. Write at most one reply object to stdout and then exit successfully. Send diagnostics to stderr, which RelayKit inherits without filtering.
 
 Backend stdin JSONL:
 
@@ -81,7 +81,15 @@ Backend stdout JSONL:
 {"messages":[{"text":"hello back","chat_id":null,"thread_id":null,"reply_to_message_id":"123"}]}
 ```
 
-To send no reply, the backend writes an empty line or no line.
+To send no reply, the backend writes an empty line or no output. A single final reply without a newline is also accepted.
+
+Validate the config locally before starting the gateway:
+
+```sh
+relaykit gateway validate-config --config-file relaykit.toml
+```
+
+Validation checks the TOML, the token value resolved from the config or environment, the poll timeout, and the backend settings. It does not contact Telegram or the HTTP backend, run the configured command, or check whether that executable exists. It cannot verify that a token is accepted by Telegram.
 
 Run RelayKit:
 
@@ -101,6 +109,7 @@ The CLI takes input in the AWS CLI grammar: `relaykit [global options] <command>
 
 | Command | Parameters | Output |
 |---|---|---|
+| `gateway validate-config` | `--config-file` (default `relaykit.toml`) | `{"Valid": true, "Backend": "http"}` (or `"jsonl"`) |
 | `gateway start-gateway` | `--config-file` (default `relaykit.toml`) | Runs until SIGINT, then prints `{"StoppedBy": "SIGINT"}` |
 | `telegram send-message` | `--config-file` (default `relaykit.toml`), `--chat-id`, `--text`, `--thread-id` | `{"ChatId": "...", "ThreadId": null, "MessageId": "..."}` |
 
@@ -152,7 +161,14 @@ The backend may return replies in the response body:
 }
 ```
 
-An empty body, `204 No Content`, or an empty `messages` list means no reply.
+An empty or whitespace-only body, `204 No Content`, or an empty `messages` list means no reply. HTTP backends must use an absolute HTTP or HTTPS URL. The HTTP backend request and the JSONL subprocess each have a 30-second deadline. A backend reply may be at most 1 MiB (including framing bytes).
+
+### Delivery and routing
+
+- By default a reply goes to the event's chat and topic. If the backend supplies a different `chat_id`, the event's topic is not reused. Specify `thread_id` to target a topic in the new chat. Topic IDs and reply message IDs must be positive integers; invalid IDs cause a delivery error instead of silently sending without the requested topic or reply. `telegram.allowed_chats` filters *incoming* updates only.
+- Failed Telegram polls retry with a delay that grows from 2 to 30 seconds and resets after a successful poll. The `telegram.poll_timeout_seconds` setting accepts 0 through 50 seconds (default 30); the request deadline allows another 10 seconds.
+- A failed backend call or reply is logged and RelayKit moves on to the next update. It does not automatically retry the failed event or send later replies from the same batch after a delivery failure. This avoids replaying operations with uncertain outcomes. RelayKit keeps the poll offset in memory and acknowledges it on the next poll; restart or interruption before acknowledgement can still lead to redelivery.
+- RelayKit's diagnostics omit raw argument values and upstream response bodies. Do not write secrets to a JSONL backend's stderr.
 
 ## Development
 

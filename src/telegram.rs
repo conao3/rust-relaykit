@@ -2,12 +2,17 @@ use crate::{
     config::TelegramConfig,
     protocol::{ChatKind, ChatRef, MessageRef, RelayEvent, SenderRef},
 };
-use anyhow::{Context, Result};
-use reqwest::Url;
-use serde::{Deserialize, Serialize};
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{StatusCode, Url};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use std::{fmt, time::Duration};
 
-#[derive(Debug, Clone)]
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL_GRACE: Duration = Duration::from_secs(10);
+const MAX_POLL_TIMEOUT_SECONDS: u64 = 50;
+
+#[derive(Clone)]
 pub struct TelegramClient {
     client: reqwest::Client,
     base_url: Url,
@@ -15,17 +20,43 @@ pub struct TelegramClient {
     poll_timeout_seconds: u64,
 }
 
+impl fmt::Debug for TelegramClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramClient")
+            .field("poll_timeout_seconds", &self.poll_timeout_seconds)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TelegramClient {
     pub fn from_config(config: &TelegramConfig) -> Result<Self> {
+        ensure!(
+            config.poll_timeout_seconds <= MAX_POLL_TIMEOUT_SECONDS,
+            "telegram.poll_timeout_seconds must be between 0 and {MAX_POLL_TIMEOUT_SECONDS}"
+        );
         let token = config.resolve_token()?;
         let base_url = Url::parse(&format!("https://api.telegram.org/bot{token}/"))
             .context("failed to construct Telegram API URL")?;
         Ok(Self {
-            client: reqwest::Client::new(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(reqwest::Error::without_url)
+                .context("failed to build Telegram HTTP client")?,
             base_url,
             allowed_chats: config.allowed_chats.clone(),
             poll_timeout_seconds: config.poll_timeout_seconds,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn local_fixture(base_url: &str, allowed_chats: Vec<String>) -> Self {
+        Self {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            base_url: Url::parse(base_url).unwrap(),
+            allowed_chats,
+            poll_timeout_seconds: 0,
+        }
     }
 
     pub fn poll_timeout_seconds(&self) -> u64 {
@@ -45,18 +76,8 @@ impl TelegramClient {
             payload["offset"] = json!(offset);
         }
 
-        let response: TelegramResponse<Vec<TelegramUpdate>> = self
-            .client
-            .post(self.method_url("getUpdates")?)
-            .json(&payload)
-            .send()
-            .await
-            .context("failed to call Telegram getUpdates")?
-            .json()
-            .await
-            .context("failed to parse Telegram getUpdates response")?;
-
-        response.into_result("getUpdates")
+        let timeout = Duration::from_secs(self.poll_timeout_seconds) + POLL_GRACE;
+        self.call("getUpdates", &payload, timeout).await
     }
 
     pub async fn send_message(
@@ -66,58 +87,85 @@ impl TelegramClient {
         text: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<Value> {
-        let mut payload = json!({
-            "chat_id": chat_id,
-            "text": text
-        });
+        let payload = send_message_payload(chat_id, thread_id, text, reply_to_message_id)?;
+        self.call("sendMessage", &payload, REQUEST_TIMEOUT).await
+    }
 
-        if let Some(thread_id) = thread_id.and_then(|id| id.parse::<i64>().ok()) {
-            payload["message_thread_id"] = json!(thread_id);
-        }
-        if let Some(reply_to_message_id) = reply_to_message_id.and_then(|id| id.parse::<i64>().ok())
-        {
-            payload["reply_parameters"] = json!({ "message_id": reply_to_message_id });
-        }
-
-        let response: TelegramResponse<Value> = self
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: &str,
+        payload: &Value,
+        timeout: Duration,
+    ) -> Result<T> {
+        let url = self
+            .base_url
+            .join(method)
+            .context("failed to build Telegram method URL")?;
+        let response = self
             .client
-            .post(self.method_url("sendMessage")?)
-            .json(&payload)
+            .post(url)
+            .json(payload)
+            .timeout(timeout)
             .send()
             .await
-            .context("failed to call Telegram sendMessage")?
-            .json()
-            .await
-            .context("failed to parse Telegram sendMessage response")?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("failed to call Telegram {method}"))?;
+        let status = response.status();
+        let response: TelegramResponse<T> = response.json().await.map_err(|error| {
+            // Neither the request URL (containing the bot token) nor an error value from
+            // the response should be emitted as part of the diagnostic.
+            let reason = if error.is_timeout() {
+                "timed out reading the response"
+            } else {
+                "could not read or decode the response"
+            };
+            anyhow::anyhow!("Telegram {method} {reason} (HTTP {status})")
+        })?;
 
-        response.into_result("sendMessage")
+        response.into_result(method, status)
     }
+}
 
-    fn method_url(&self, method: &str) -> Result<Url> {
-        self.base_url
-            .join(method)
-            .with_context(|| format!("failed to build Telegram method URL for {method}"))
+fn telegram_message_id(id: &str, label: &str) -> Result<i64> {
+    id.parse::<i64>()
+        .ok()
+        .filter(|&number| number > 0)
+        .with_context(|| format!("Telegram {label} must be a positive integer"))
+}
+
+fn send_message_payload(
+    chat_id: &str,
+    thread_id: Option<&str>,
+    text: &str,
+    reply_to_message_id: Option<&str>,
+) -> Result<Value> {
+    let mut payload = json!({ "chat_id": chat_id, "text": text });
+    if let Some(id) = thread_id {
+        payload["message_thread_id"] = json!(telegram_message_id(id, "thread ID")?);
     }
+    if let Some(id) = reply_to_message_id {
+        payload["reply_parameters"] =
+            json!({ "message_id": telegram_message_id(id, "reply message ID")? });
+    }
+    Ok(payload)
 }
 
 #[derive(Debug, Deserialize)]
 struct TelegramResponse<T> {
     ok: bool,
     result: Option<T>,
-    description: Option<String>,
+    error_code: Option<u16>,
 }
 
 impl<T> TelegramResponse<T> {
-    fn into_result(self, method: &str) -> Result<T> {
-        if self.ok {
+    fn into_result(self, method: &str, status: StatusCode) -> Result<T> {
+        if self.ok && status.is_success() {
             self.result
                 .with_context(|| format!("Telegram {method} response did not contain result"))
+        } else if let Some(code) = self.error_code {
+            bail!("Telegram {method} failed (HTTP {status}, API error {code})");
         } else {
-            anyhow::bail!(
-                "Telegram {method} failed: {}",
-                self.description
-                    .unwrap_or_else(|| "unknown error".to_owned())
-            );
+            bail!("Telegram {method} failed (HTTP {status})");
         }
     }
 }
@@ -217,6 +265,39 @@ impl TelegramChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_routing_ids_before_sending() {
+        for id in ["", "bad", "-1", "0", "9223372036854775808"] {
+            assert!(send_message_payload("-1001", Some(id), "hello", None).is_err());
+            assert!(send_message_payload("-1001", None, "hello", Some(id)).is_err());
+        }
+        assert_eq!(
+            send_message_payload("-1001", Some("21"), "hello", Some("42")).unwrap(),
+            json!({
+                "chat_id": "-1001",
+                "text": "hello",
+                "message_thread_id": 21,
+                "reply_parameters": {"message_id": 42}
+            })
+        );
+    }
+
+    #[test]
+    fn telegram_errors_keep_status_and_code_but_not_description() {
+        let telegram: TelegramResponse<Value> = serde_json::from_value(json!({
+            "ok": false,
+            "error_code": 429,
+            "description": "synthetic-sensitive-value",
+        }))
+        .unwrap();
+        let error = telegram
+            .into_result("getUpdates", StatusCode::TOO_MANY_REQUESTS)
+            .unwrap_err();
+        let message = format!("{error:#}");
+        assert!(message.contains("API error 429"));
+        assert!(!message.contains("synthetic-sensitive-value"));
+    }
 
     #[test]
     fn converts_text_update_to_relay_event() {

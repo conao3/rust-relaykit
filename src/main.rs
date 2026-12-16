@@ -7,7 +7,9 @@ use relaykit::{backend::BackendClient, config::Config, telegram::TelegramClient}
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tracing_subscriber::{EnvFilter, fmt};
+use tracing_subscriber::{
+    EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
+};
 
 use error::{Result, other, target};
 use output::{OutputFormat, Response};
@@ -44,6 +46,8 @@ enum GatewayCommand {
     /// Poll Telegram updates, post each normalized event to the backend, and send its replies until interrupted
     #[command(name = "start-gateway")]
     Start(ConfigFileArgs),
+    /// Validate configuration and report the backend transport without contacting either service
+    ValidateConfig(ConfigFileArgs),
 }
 
 #[derive(Subcommand)]
@@ -66,14 +70,14 @@ struct SendMessageArgs {
     #[arg(long, default_value = "relaykit.toml")]
     config_file: PathBuf,
     /// Telegram chat ID
-    #[arg(long)]
+    #[arg(long, allow_negative_numbers = true)]
     chat_id: String,
     /// Message text
     #[arg(long)]
     text: String,
     /// Telegram forum topic ID (message_thread_id)
-    #[arg(long)]
-    thread_id: Option<String>,
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    thread_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -82,6 +86,13 @@ struct SendMessageReport {
     chat_id: String,
     thread_id: Option<String>,
     message_id: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct ValidateConfigReport {
+    valid: bool,
+    backend: &'static str,
 }
 
 #[derive(Serialize)]
@@ -113,6 +124,13 @@ fn load(config_file: &Path) -> Result<Config> {
     Config::load(config_file).map_err(target_error)
 }
 
+fn load_gateway(config_file: &Path) -> Result<(TelegramClient, BackendClient)> {
+    let config = load(config_file)?;
+    let telegram = TelegramClient::from_config(&config.telegram).map_err(target_error)?;
+    let backend = BackendClient::new(config.backend).map_err(target_error)?;
+    Ok((telegram, backend))
+}
+
 fn runtime() -> Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -124,7 +142,6 @@ fn run() -> Result<()> {
     let mut root = Cli::command();
     root.build();
     let argv = grammar::prepare(&root, std::env::args_os().collect())?;
-    let debug = argv.iter().any(|token| token == "--debug");
 
     let cli = match Cli::try_parse_from(&argv) {
         Ok(cli) => cli,
@@ -135,52 +152,62 @@ fn run() -> Result<()> {
         }
     };
 
-    let directive = if debug {
+    let directive = if cli.debug {
         "relaykit=debug"
     } else {
         "relaykit=info"
     };
-    fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(
-            EnvFilter::from_default_env().add_directive(
-                directive
-                    .parse()
-                    .map_err(|error| other(format!("{error}")))?,
-            ),
+    let filter = EnvFilter::from_default_env().add_directive(
+        directive
+            .parse()
+            .map_err(|error| other(format!("{error}")))?,
+    );
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_filter(filter_fn(|metadata| {
+                    metadata.target() == "relaykit" || metadata.target().starts_with("relaykit::")
+                })),
         )
         .init();
-    if debug {
-        tracing::debug!(argv = ?&argv[1..], "parsed arguments");
-    }
+    tracing::debug!("parsed arguments");
 
     let (name, value) = match cli.command {
         Command::Gateway(GatewayCommand::Start(args)) => {
-            let config = load(&args.config_file)?;
-            let telegram = TelegramClient::from_config(&config.telegram).map_err(target_error)?;
-            let backend = BackendClient::new(config.backend).map_err(target_error)?;
+            let (telegram, backend) = load_gateway(&args.config_file)?;
             runtime()?
                 .block_on(relaykit::serve::run(telegram, backend))
-                .map_err(target_error)?;
+                .map_err(|error| other(format!("{error:#}")))?;
             let report = StartGatewayReport {
                 stopped_by: "SIGINT".to_owned(),
             };
             ("start-gateway", to_value(&report)?)
         }
+        Command::Gateway(GatewayCommand::ValidateConfig(args)) => {
+            let (_, backend) = load_gateway(&args.config_file)?;
+            let report = ValidateConfigReport {
+                valid: true,
+                backend: backend.transport(),
+            };
+            ("validate-config", to_value(&report)?)
+        }
         Command::Telegram(TelegramCommand::Send(args)) => {
+            let thread_id = args.thread_id.map(|id| id.to_string());
             let config = load(&args.config_file)?;
             let telegram = TelegramClient::from_config(&config.telegram).map_err(target_error)?;
             let message = runtime()?
                 .block_on(telegram.send_message(
                     &args.chat_id,
-                    args.thread_id.as_deref(),
+                    thread_id.as_deref(),
                     &args.text,
                     None,
                 ))
                 .map_err(target_error)?;
             let report = SendMessageReport {
                 chat_id: args.chat_id,
-                thread_id: args.thread_id,
+                thread_id,
                 message_id: message.get("message_id").map(|id| match id {
                     Value::String(id) => id.clone(),
                     id => id.to_string(),
