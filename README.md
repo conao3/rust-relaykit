@@ -20,9 +20,9 @@
 
 # relaykit
 
-RelayKit connects messaging platforms to an AI agent backend that you write in any language. RelayKit and your backend talk through small JSON protocols, so your application depends on no platform SDK.
+relaykit connects messaging platforms to an AI agent backend that you write in any language. relaykit and your backend talk through small JSON protocols, so your application depends on no platform SDK.
 
-The first-party platform adapter is Telegram. RelayKit polls the Telegram Bot API, sends each message to your backend as a normalized JSON event, and posts your backend's replies back to the chat.
+The first-party platform adapter is Telegram. relaykit polls the Telegram Bot API, sends each message to your backend as a normalized JSON event, and posts your backend's replies back to the chat.
 
 ## Architecture
 
@@ -39,7 +39,7 @@ You can write the backend in any language that receives HTTP JSON. A command tha
 
 ## Install
 
-RelayKit is a Rust crate with one binary, `relaykit`. Build and install it with Cargo:
+relaykit is a Rust crate with one binary, `relaykit`. Build and install it with Cargo:
 
 ```sh
 cargo install --git https://github.com/conao3/rust-relaykit
@@ -67,7 +67,7 @@ token_env = "TELEGRAM_BOT_TOKEN"
 command = ["python3", "agent.py"]
 ```
 
-RelayKit starts one backend process per event, writes one normalized JSON object plus a newline to stdin, then closes stdin. Write at most one reply object to stdout and then exit successfully. Send diagnostics to stderr, which RelayKit inherits without filtering.
+relaykit starts one backend process per event, writes one normalized JSON object plus a newline to stdin, then closes stdin. Write at most one reply object to stdout and then exit successfully. Send diagnostics to stderr, which relaykit inherits without filtering.
 
 Backend stdin JSONL:
 
@@ -91,7 +91,7 @@ relaykit gateway validate-config --config-file relaykit.toml
 
 Validation checks the TOML, the token value resolved from the config or environment, the poll timeout, and the backend settings. It does not contact Telegram or the HTTP backend, run the configured command, or check whether that executable exists. It cannot verify that a token is accepted by Telegram.
 
-Run RelayKit:
+Run relaykit:
 
 ```sh
 relaykit gateway start-gateway --config-file relaykit.toml
@@ -100,7 +100,7 @@ relaykit gateway start-gateway --config-file relaykit.toml
 Send an outbound Telegram message from the command line:
 
 ```sh
-relaykit telegram send-message --config-file relaykit.toml --chat-id 123456 --text 'hello from RelayKit'
+relaykit telegram send-message --config-file relaykit.toml --chat-id 123456 --text 'hello from relaykit'
 ```
 
 ## CLI
@@ -113,16 +113,16 @@ The CLI takes input in the AWS CLI grammar: `relaykit [global options] <command>
 | `gateway start-gateway` | `--config-file` (default `relaykit.toml`) | Runs until SIGINT, then prints `{"StoppedBy": "SIGINT"}` |
 | `telegram send-message` | `--config-file` (default `relaykit.toml`), `--chat-id`, `--text`, `--thread-id` | `{"ChatId": "...", "ThreadId": null, "MessageId": "..."}` |
 
-- Each parameter is a named `--kebab-case` option. RelayKit takes no positional arguments.
-- RelayKit replaces a value starting with `file://` with the content of that file (for example `--text file://message.txt`). Read stdin with `file:///dev/stdin`.
+- Each parameter is a named `--kebab-case` option. relaykit takes no positional arguments.
+- relaykit replaces a value starting with `file://` with the content of that file (for example `--text file://message.txt`). Read stdin with `file:///dev/stdin`.
 - Global options: `--output json|text|table` (default `json`), `--debug` (debug logs on stderr), `--version`.
 - `help` works at each level: `relaykit help`, `relaykit telegram help`, `relaykit telegram send-message help`.
 - `gateway start-gateway` runs as a long-lived process. It writes its logs to stderr and prints its result when it stops.
-- Exit codes: `0` success, `252` syntax or parameter error, `254` RelayKit cannot read the config, the config is incomplete, or Telegram rejected the call, `255` other failures.
+- Exit codes: `0` success, `252` syntax or parameter error, `254` relaykit cannot read the config, the config is incomplete, or Telegram rejected the call, `255` other failures.
 
 ## Backend event protocol
 
-RelayKit posts a normalized event to the configured backend URL:
+relaykit posts a normalized event to the configured backend URL:
 
 ```json
 {
@@ -167,8 +167,8 @@ An empty or whitespace-only body, `204 No Content`, or an empty `messages` list 
 
 - By default a reply goes to the event's chat and topic. If the backend supplies a different `chat_id`, the event's topic is not reused. Specify `thread_id` to target a topic in the new chat. Topic IDs and reply message IDs must be positive integers; invalid IDs cause a delivery error instead of silently sending without the requested topic or reply. `telegram.allowed_chats` filters *incoming* updates only.
 - Failed Telegram polls retry with a delay that grows from 2 to 30 seconds and resets after a successful poll. The `telegram.poll_timeout_seconds` setting accepts 0 through 50 seconds (default 30); the request deadline allows another 10 seconds.
-- A failed backend call or reply is logged and RelayKit moves on to the next update. It does not automatically retry the failed event or send later replies from the same batch after a delivery failure. This avoids replaying operations with uncertain outcomes. RelayKit keeps the poll offset in memory and acknowledges it on the next poll; restart or interruption before acknowledgement can still lead to redelivery.
-- RelayKit's diagnostics omit raw argument values and upstream response bodies. Do not write secrets to a JSONL backend's stderr.
+- A failed backend call or reply is logged and relaykit moves on to the next update. It does not automatically retry the failed event or send later replies from the same batch after a delivery failure. This avoids replaying operations with uncertain outcomes. relaykit keeps the poll offset in memory and acknowledges it on the next poll; restart or interruption before acknowledgement can still lead to redelivery.
+- relaykit's diagnostics omit raw argument values and upstream response bodies. Do not write secrets to a JSONL backend's stderr.
 
 ## Development
 
