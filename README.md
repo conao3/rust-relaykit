@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/banner.png" alt="RelayKit, a language-neutral communication gateway for AI agents" width="880">
+  <img src="docs/assets/banner.png" alt="relaykit, a language-neutral communication gateway for AI agents" width="880">
 </p>
 
 <p align="center"><strong>A language-neutral communication gateway for AI agents</strong></p>
@@ -18,7 +18,7 @@
   <a href="#development">Development</a>
 </p>
 
-# RelayKit
+# relaykit
 
 RelayKit connects messaging platforms to an AI agent backend that you write in any language. RelayKit and your backend talk through small JSON protocols, so your application depends on no platform SDK.
 
