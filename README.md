@@ -42,7 +42,7 @@ You can write the backend in any language that receives HTTP JSON. A command tha
 relaykit is a Rust crate with one binary, `relaykit`. Build and install it with Cargo:
 
 ```sh
-cargo install --git https://github.com/conao3/rust-relaykit
+cargo install relaykit
 ```
 
 ## Quick start
@@ -180,6 +180,17 @@ nix develop -c cargo fmt --check
 nix develop -c cargo check
 nix develop -c cargo clippy --all-targets -- -D warnings
 nix develop -c cargo test
+```
+
+## Release
+
+After CI passes on `master`, run [release.yml](.github/workflows/release.yml)
+with a `patch`, `minor`, or `major` bump. The workflow verifies the package,
+pushes the version commit and tag together, publishes to crates.io using
+OIDC Trusted Publishing, and creates a GitHub Release with generated notes.
+
+```sh
+gh workflow run release.yml --repo conao3/rust-relaykit --ref master -f version_bump=patch
 ```
 
 ## License

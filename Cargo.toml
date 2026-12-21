@@ -5,6 +5,8 @@ edition = "2024"
 license = "Apache-2.0"
 description = "Language-neutral communication gateway for AI agents"
 readme = "README.md"
+repository = "https://github.com/conao3/rust-relaykit"
+include = ["/src/**", "/tests/**", "/Cargo.lock", "/README.md", "/LICENSE"]
 
 [dependencies]
 anyhow = "1.0.105"
