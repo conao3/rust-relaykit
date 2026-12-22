@@ -70,6 +70,8 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           read -ra files <<< "$VERSION_FILES"
           git commit -m "Bump version to $VERSION" -- "${files[@]}"
+      - name: Test crate
+        run: nix develop --command cargo test --locked
       - name: Verify crate
         run: nix develop --command cargo publish --locked --dry-run
       - name: Bundle the version commit

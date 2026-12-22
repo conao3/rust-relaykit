@@ -1,28 +1,72 @@
 {
-  description = "RelayKit development environment";
+  description = "Language-neutral communication gateway for AI agents";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    flake-parts.url = "github:hercules-ci/flake-parts";
+    treefmt-nix = {
+      url = "github:numtide/treefmt-nix";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
-    { self, nixpkgs }:
-    let
-      system = "x86_64-linux";
-      pkgs = import nixpkgs { inherit system; };
-    in
-    {
-      devShells.${system}.default = pkgs.mkShell {
-        packages = with pkgs; [
-          cargo
-          clippy
-          pkg-config
-          rust-analyzer
-          rustc
-          rustfmt
-        ];
-      };
+    inputs@{ flake-parts, ... }:
+    flake-parts.lib.mkFlake { inherit inputs; } {
+      systems = [
+        "x86_64-linux"
+        "aarch64-darwin"
+      ];
 
-      formatter.${system} = pkgs.nixfmt;
+      imports = [ inputs.treefmt-nix.flakeModule ];
+
+      perSystem =
+        { self', pkgs, ... }:
+        let
+          cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
+        in
+        {
+          packages.default = pkgs.rustPlatform.buildRustPackage {
+            pname = "relaykit";
+            inherit (cargoToml.package) version;
+            src = pkgs.lib.cleanSource ./.;
+            cargoLock.lockFile = ./Cargo.lock;
+            nativeBuildInputs = [ pkgs.pkg-config ];
+            buildInputs = [ pkgs.aws-lc ];
+            nativeCheckInputs = [ pkgs.cacert ];
+            preCheck = ''
+              export SSL_CERT_FILE="${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt"
+            '';
+            meta = {
+              description = "Language-neutral communication gateway for AI agents";
+              homepage = "https://github.com/conao3/rust-relaykit";
+              license = pkgs.lib.licenses.asl20;
+              mainProgram = "relaykit";
+              platforms = pkgs.lib.platforms.unix;
+            };
+          };
+
+          checks.package = self'.packages.default;
+
+          devShells.default = pkgs.mkShell {
+            packages = with pkgs; [
+              cargo
+              clippy
+              gnumake
+              pkg-config
+              rust-analyzer
+              rustc
+              rustfmt
+            ];
+          };
+
+          treefmt.programs = {
+            nixfmt.enable = true;
+            rustfmt = {
+              enable = true;
+              edition = "2024";
+            };
+          };
+        };
     };
 }

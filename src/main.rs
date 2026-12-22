@@ -62,14 +62,14 @@ pub(crate) enum TelegramCommand {
 
 #[derive(Args)]
 pub(crate) struct ConfigFileArgs {
-    /// Path of the RelayKit TOML config
+    /// Path of the relaykit TOML config
     #[arg(long, default_value = "relaykit.toml")]
     config_file: PathBuf,
 }
 
 #[derive(Args)]
 pub(crate) struct SendMessageArgs {
-    /// Path of the RelayKit TOML config
+    /// Path of the relaykit TOML config
     #[arg(long, default_value = "relaykit.toml")]
     config_file: PathBuf,
     /// Telegram chat ID
