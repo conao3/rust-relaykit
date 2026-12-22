@@ -291,4 +291,77 @@ command = ["python3", "agent.py"]
             assert!(!err.contains("synthetic-marker"), "{err}");
         }
     }
+
+    #[test]
+    fn resolves_token_precedence_and_validates_env_and_token_characters() {
+        // Non-empty `token` takes precedence over `token_env` even when `token_env` is unset.
+        let direct = TelegramConfig {
+            token: Some("12345:direct_TOKEN-ok".to_owned()),
+            token_env: Some("RELAYKIT_NONEXISTENT_ENV_VAR".to_owned()),
+            allowed_chats: Vec::new(),
+            poll_timeout_seconds: 30,
+        };
+        assert_eq!(direct.resolve_token().unwrap(), "12345:direct_TOKEN-ok");
+
+        // Whitespace-only `token` falls back to `token_env`; `PATH` is set in test environments
+        // and contains `:` or `/`, allowing verification that `token_env` was consulted.
+        let whitespace_fallback = TelegramConfig {
+            token: Some("   \t  ".to_owned()),
+            token_env: Some("RELAYKIT_NONEXISTENT_ENV_VAR".to_owned()),
+            allowed_chats: Vec::new(),
+            poll_timeout_seconds: 30,
+        };
+        let fallback_err = whitespace_fallback.resolve_token().unwrap_err().to_string();
+        assert!(
+            fallback_err.contains("unset environment variable"),
+            "{fallback_err}"
+        );
+
+        // Both missing or whitespace-only fails cleanly.
+        let missing = TelegramConfig {
+            token: Some("  ".to_owned()),
+            token_env: Some("  ".to_owned()),
+            allowed_chats: Vec::new(),
+            poll_timeout_seconds: 30,
+        };
+        assert!(
+            missing
+                .resolve_token()
+                .unwrap_err()
+                .to_string()
+                .contains("telegram token is missing")
+        );
+
+        // Invalid `token_env` names containing `=` or NUL are rejected before lookup.
+        for bad_env in ["BAD=NAME", "BAD\0NAME"] {
+            let cfg = TelegramConfig {
+                token: None,
+                token_env: Some(bad_env.to_owned()),
+                allowed_chats: Vec::new(),
+                poll_timeout_seconds: 30,
+            };
+            assert!(
+                cfg.resolve_token()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a valid environment variable name")
+            );
+        }
+
+        // URL-altering characters in token are rejected.
+        for bad_token in ["123:abc/def", "123:abc?x=1", "123:abc#frag", "123:abc def"] {
+            let cfg = TelegramConfig {
+                token: Some(bad_token.to_owned()),
+                token_env: None,
+                allowed_chats: Vec::new(),
+                poll_timeout_seconds: 30,
+            };
+            assert!(
+                cfg.resolve_token()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid characters")
+            );
+        }
+    }
 }

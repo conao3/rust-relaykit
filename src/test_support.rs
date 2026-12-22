@@ -2,7 +2,10 @@ use std::{
     future::Future,
     io::{BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
-    sync::{Arc, Mutex, Once},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -69,37 +72,72 @@ pub async fn capture_logs<F: Future>(future: F) -> (F::Output, String) {
     (output, text)
 }
 
-type Request = (String, Value);
+pub type Request = (String, Value);
 
-pub fn http_server(responses: Vec<String>) -> (String, JoinHandle<Vec<Request>>) {
+pub struct MockHttpServer {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<Vec<Request>>>,
+}
+
+impl MockHttpServer {
+    pub fn join(mut self) -> thread::Result<Vec<Request>> {
+        self.handle
+            .take()
+            .expect("mock HTTP server handle already joined")
+            .join()
+    }
+}
+
+impl Drop for MockHttpServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn http_server(responses: Vec<String>) -> (String, MockHttpServer) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = Arc::clone(&stop);
 
     let handle = thread::spawn(move || {
-        responses
-            .into_iter()
-            .map(|response| {
-                let mut stream = accept(&listener);
-                let timeout = Some(Duration::from_secs(5));
-                stream.set_read_timeout(timeout).unwrap();
-                stream.set_write_timeout(timeout).unwrap();
-                let request = read_request(&stream);
-                // An oversized test response can be abandoned by the client.
-                let _ = stream.write_all(response.as_bytes());
-                request
-            })
-            .collect()
+        let mut collected = Vec::with_capacity(responses.len());
+        for response in responses {
+            let Some(mut stream) = accept(&listener, &worker_stop) else {
+                break;
+            };
+            let timeout = Some(Duration::from_secs(5));
+            stream.set_read_timeout(timeout).unwrap();
+            stream.set_write_timeout(timeout).unwrap();
+            let request = read_request(&stream);
+            // An oversized test response can be abandoned by the client.
+            let _ = stream.write_all(response.as_bytes());
+            collected.push(request);
+        }
+        collected
     });
 
-    (url, handle)
+    (
+        url,
+        MockHttpServer {
+            stop,
+            handle: Some(handle),
+        },
+    )
 }
 
-fn accept(listener: &TcpListener) -> TcpStream {
+fn accept(listener: &TcpListener, stop: &AtomicBool) -> Option<TcpStream> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
         match listener.accept() {
-            Ok((stream, _)) => return stream,
+            Ok((stream, _)) => return Some(stream),
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
@@ -130,9 +168,15 @@ fn read_request(stream: &TcpStream) -> Request {
             length = Some(value.trim().parse().unwrap());
         }
     }
-    let mut body = vec![0; length.unwrap()];
+    let length = length.unwrap_or(0);
+    if length == 0 {
+        return (path, Value::Null);
+    }
+    let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
-    (path, serde_json::from_slice(&body).unwrap())
+    let parsed = serde_json::from_slice(&body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+    (path, parsed)
 }
 
 pub fn response(status: &str, body: &str) -> String {
@@ -140,4 +184,30 @@ pub fn response(status: &str, body: &str) -> String {
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
         body.len()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_bodyless_requests_and_stops_cleanly_on_early_drop() {
+        let (url, server) = http_server(vec![
+            response("200 OK", r#"{"ok":true}"#),
+            response("200 OK", r#"{"ok":true}"#),
+        ]);
+        let addr = url.strip_prefix("http://").unwrap().trim_end_matches('/');
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).unwrap();
+        assert!(reply.contains("200 OK"));
+
+        // Dropping with an unconsumed second response must return immediately without hanging.
+        let started = Instant::now();
+        drop(server);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
 }

@@ -309,4 +309,82 @@ mod tests {
             "{dirty}"
         );
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arbitrary_json_value() -> impl Strategy<Value = Value> {
+            let leaf = prop_oneof![
+                Just(Value::Null),
+                any::<bool>().prop_map(Value::Bool),
+                any::<i64>().prop_map(|n| Value::Number(n.into())),
+                prop_oneof![
+                    any::<String>(),
+                    Just("first\rsecond\r\nthird\t\x1b[31mred\x1b[0m\x07".to_owned()),
+                    Just("日本語と🦀絵文字".to_owned()),
+                ]
+                .prop_map(Value::String),
+            ];
+            leaf.prop_recursive(3, 32, 6, |inner| {
+                prop_oneof![
+                    prop::collection::vec(inner.clone(), 0..5).prop_map(Value::Array),
+                    prop::collection::btree_map(any::<String>(), inner, 0..5).prop_map(|entries| {
+                        let map: serde_json::Map<String, Value> = entries.into_iter().collect();
+                        Value::Object(map)
+                    }),
+                ]
+            })
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                .. ProptestConfig::default()
+            })]
+
+            #[test]
+            fn table_blocks_always_close_and_maintain_uniform_display_width(
+                title in any::<String>(),
+                value in arbitrary_json_value(),
+            ) {
+                let rendered = render(&title, Response { value }, OutputFormat::Table).unwrap();
+                prop_assert!(rendered.ends_with('\n'));
+                prop_assert!(!rendered.contains('\r'));
+                prop_assert!(!rendered.contains('\t'));
+                prop_assert!(!rendered.contains('\x1b'));
+
+                let mut blocks: Vec<Vec<&str>> = Vec::new();
+                for line in rendered.lines() {
+                    if line.starts_with('-') {
+                        blocks.push(vec![line]);
+                    } else {
+                        prop_assert!(
+                            !blocks.is_empty(),
+                            "content line before top border: {rendered}"
+                        );
+                        blocks.last_mut().unwrap().push(line);
+                    }
+                }
+                prop_assert!(!blocks.is_empty());
+
+                for block in blocks {
+                    prop_assert!(block.len() >= 3, "unclosed table block: {block:?}");
+                    prop_assert!(block[0].chars().all(|ch| ch == '-'));
+                    let bottom = *block.last().unwrap();
+                    prop_assert!(
+                        bottom.starts_with('+') && bottom.ends_with('+'),
+                        "missing bottom border in block: {block:?}"
+                    );
+                    let widths: Vec<usize> = block.iter().map(|line| line.width()).collect();
+                    prop_assert!(
+                        widths.windows(2).all(|pair| pair[0] == pair[1]),
+                        "inconsistent widths {widths:?} in block:\n{}",
+                        block.join("\n")
+                    );
+                }
+            }
+        }
+    }
 }

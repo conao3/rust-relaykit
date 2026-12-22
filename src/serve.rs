@@ -278,6 +278,18 @@ async fn poll_once(
     Ok(had_updates)
 }
 
+pub(crate) fn claim_next_offset(offset: &mut Option<i64>, update_id: i64) -> Option<i64> {
+    if offset.is_some_and(|minimum| update_id < minimum) {
+        return None;
+    }
+    let Some(next_offset) = update_id.checked_add(1) else {
+        warn!("ignoring Telegram update with an unsupported ID");
+        return None;
+    };
+    *offset = Some(next_offset);
+    Some(next_offset)
+}
+
 async fn process_updates<F: Future<Output = ()>>(
     telegram: &TelegramClient,
     backend: &BackendClient,
@@ -295,16 +307,14 @@ async fn process_updates<F: Future<Output = ()>>(
             break;
         }
 
+        // A failed dispatch or send may already have produced side effects. Move
+        // on rather than replaying that update or blocking the rest of the batch.
         if offset.is_some_and(|minimum| update.update_id < minimum) {
             continue;
         }
-        let Some(next_offset) = update.update_id.checked_add(1) else {
-            warn!("ignoring Telegram update with an unsupported ID");
+        if claim_next_offset(offset, update.update_id).is_none() {
             continue;
-        };
-        // A failed dispatch or send may already have produced side effects. Move
-        // on rather than replaying that update or blocking the rest of the batch.
-        *offset = Some(next_offset);
+        }
         let Some(event) = update.into_relay_event() else {
             continue;
         };
@@ -734,5 +744,141 @@ mod tests {
             reply_destination("-1", Some("42"), &reply),
             ("-2", Some("64"))
         );
+    }
+
+    #[tokio::test]
+    async fn ignores_i64_max_update_id_without_overflow_and_processes_valid_neighbors() {
+        let telegram_updates = json!({
+            "ok": true,
+            "result": [
+                update(12, -1),
+                update(i64::MAX, -1),
+                update(10, -1)
+            ]
+        });
+        let (url, server) = http_server(vec![
+            response("200 OK", &telegram_updates.to_string()),
+            response("200 OK", r#"{"ok":true,"result":{"message_id":101}}"#),
+            response("200 OK", r#"{"ok":true,"result":{"message_id":102}}"#),
+        ]);
+        let telegram = TelegramClient::local_fixture(&url, vec!["-1".into()]);
+        let backend = BackendClient::new(BackendConfig {
+            url: None,
+            command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                r#"IFS= read -r _; printf '{"messages":[{"text":"ack"}]}'"#.into(),
+            ]),
+        })
+        .unwrap();
+
+        let mut offset = None;
+        let (had_updates, logs) = capture_logs(poll_once(&telegram, &backend, &mut offset)).await;
+        assert!(had_updates.unwrap());
+        assert_eq!(offset, Some(13));
+        assert!(logs.contains("unsupported ID"), "{logs}");
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[test]
+    fn poll_backoff_doubles_to_cap() {
+        let mut backoff = INITIAL_POLL_BACKOFF;
+        let mut sequence = Vec::new();
+        for _ in 0..6 {
+            sequence.push(backoff.as_secs());
+            backoff = next_poll_backoff(backoff);
+        }
+        assert_eq!(sequence, vec![2, 4, 8, 16, 30, 30]);
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn boundary_update_id() -> impl Strategy<Value = i64> {
+            prop_oneof![
+                Just(i64::MIN),
+                Just(-1),
+                Just(0),
+                Just(1),
+                Just(i64::MAX - 1),
+                Just(i64::MAX),
+                any::<i64>(),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                .. ProptestConfig::default()
+            })]
+
+            #[test]
+            fn reply_destination_preserves_topic_only_when_chat_matches_source(
+                default_chat in "-?[0-9]{1,12}",
+                default_thread in prop::option::of("[1-9][0-9]{0,9}"),
+                override_chat in prop::option::of("-?[0-9]{1,12}"),
+                override_thread in prop::option::of("[1-9][0-9]{0,9}"),
+            ) {
+                let reply = RelayReply {
+                    text: "ok".to_owned(),
+                    chat_id: override_chat.clone(),
+                    thread_id: override_thread.clone(),
+                    reply_to_message_id: None,
+                };
+                let (dest_chat, dest_thread) =
+                    reply_destination(&default_chat, default_thread.as_deref(), &reply);
+
+                let expected_chat = override_chat.as_deref().unwrap_or(&default_chat);
+                prop_assert_eq!(dest_chat, expected_chat);
+                if let Some(explicit_thread) = override_thread.as_deref() {
+                    prop_assert_eq!(dest_thread, Some(explicit_thread));
+                } else if dest_chat == default_chat {
+                    prop_assert_eq!(dest_thread, default_thread.as_deref());
+                } else {
+                    prop_assert_eq!(dest_thread, None);
+                }
+            }
+
+            #[test]
+            fn claim_next_offset_is_strictly_monotonic_and_overflow_safe(
+                batches in prop::collection::vec(
+                    prop::collection::vec(boundary_update_id(), 0..16),
+                    0..10
+                )
+            ) {
+                let mut offset: Option<i64> = None;
+                let mut claimed: Vec<i64> = Vec::new();
+                for mut batch in batches {
+                    let before = offset;
+                    batch.sort_unstable();
+                    for id in batch {
+                        let prev = offset;
+                        if let Some(next) = claim_next_offset(&mut offset, id) {
+                            prop_assert_ne!(id, i64::MAX);
+                            prop_assert_eq!(next, id + 1);
+                            if let Some(prev_val) = prev {
+                                prop_assert!(id >= prev_val);
+                                prop_assert!(next > prev_val);
+                            }
+                            claimed.push(id);
+                        } else {
+                            prop_assert_eq!(offset, prev);
+                        }
+                    }
+                    if let (Some(b), Some(a)) = (before, offset) {
+                        prop_assert!(a >= b);
+                    }
+                }
+                prop_assert!(claimed.windows(2).all(|pair| pair[0] < pair[1]));
+                if let Some(&last) = claimed.last() {
+                    prop_assert_eq!(offset, Some(last + 1));
+                } else {
+                    prop_assert_eq!(offset, None);
+                }
+            }
+        }
     }
 }

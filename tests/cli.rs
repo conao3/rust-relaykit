@@ -1,11 +1,13 @@
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use serde_json::{Value, json};
+use unicode_width::UnicodeWidthStr;
 
 struct Fixture(PathBuf);
 
@@ -92,11 +94,24 @@ fn validates_http_and_jsonl_without_contacting_or_starting_either_backend() {
         let stderr = String::from_utf8_lossy(&result.stderr);
         assert!(stderr.contains("parsed arguments"), "{stderr}");
         assert!(!stderr.contains("synthetic-marker"), "{stderr}");
+
         let result = validate(&fixture.path(), Some("synthetic-marker"), "text");
         assert_eq!(result.status.code(), Some(0));
         assert_eq!(
             String::from_utf8(result.stdout).unwrap(),
             format!("True\t{mode}\n")
+        );
+
+        let table_result = validate(&fixture.path(), Some("synthetic-marker"), "table");
+        assert_eq!(table_result.status.code(), Some(0));
+        let table_out = String::from_utf8(table_result.stdout).unwrap();
+        let lines: Vec<&str> = table_out.lines().collect();
+        assert!(lines.len() >= 5, "{table_out}");
+        assert!(lines.last().unwrap().starts_with('+'));
+        let widths: Vec<usize> = lines.iter().map(|line| line.width()).collect();
+        assert!(
+            widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "{table_out}"
         );
     }
 }
@@ -112,6 +127,16 @@ fn reports_invalid_configuration_without_printing_sensitive_values() {
             "[telegram]\ntoken = 'synthetic-marker",
             None,
             "invalid TOML config",
+        ),
+        (
+            "[telegram]\ntoken = 'synthetic-marker'\nallowed_chat = ['123']\n[backend]\ncommand = ['sh']",
+            None,
+            "unknown key 'telegram.allowed_chat'",
+        ),
+        (
+            "[telegram]\ntoken = 'synthetic-marker'",
+            None,
+            "missing required section [backend]",
         ),
         (
             "[telegram]\ntoken_env = 'RELAYKIT_TEST_TOKEN'\n[backend]\ncommand = ['sh']",
@@ -182,16 +207,54 @@ fn cli_accepts_negative_chat_ids_and_rejects_invalid_thread_ids_before_loading_c
     assert_eq!(send("bad").status.code(), Some(252));
     assert_eq!(send("0").status.code(), Some(252));
     assert_eq!(send("1").status.code(), Some(254));
-    let help = relaykit()
-        .args(["gateway", "validate-config", "help"])
-        .output()
-        .unwrap();
-    assert_eq!(help.status.code(), Some(0));
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Validate configuration"));
 }
 
 #[test]
-fn file_values_remain_literal_and_are_not_logged_in_debug_mode() {
+fn supports_help_at_every_command_level_and_version_flag() {
+    let version = relaykit().arg("--version").output().unwrap();
+    assert_eq!(version.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&version.stdout).starts_with("relaykit "),
+        "{:?}",
+        version.stdout
+    );
+
+    for args in [
+        &["help"][..],
+        &["gateway", "help"][..],
+        &["telegram", "help"][..],
+        &["gateway", "validate-config", "help"][..],
+        &["telegram", "send-message", "help"][..],
+    ] {
+        let out = relaykit().args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "failed for {args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("Usage:"),
+            "missing Usage for {args:?}"
+        );
+        assert!(out.stderr.is_empty(), "unexpected stderr for {args:?}");
+    }
+
+    // `help` in an option value slot remains a literal string rather than triggering `--help`.
+    let fixture = Fixture::new();
+    let literal_help = relaykit()
+        .args([
+            "telegram",
+            "send-message",
+            "--chat-id",
+            "1",
+            "--text",
+            "help",
+            "--config-file",
+        ])
+        .arg(fixture.path())
+        .output()
+        .unwrap();
+    assert_eq!(literal_help.status.code(), Some(254));
+}
+
+#[test]
+fn file_values_and_piped_stdin_remain_literal_and_bounded() {
     let fixture = Fixture::new();
     let file = fixture.0.join("message.txt");
     fs::write(&file, "--synthetic-private-message\n").unwrap();
@@ -216,4 +279,121 @@ fn file_values_remain_literal_and_are_not_logged_in_debug_mode() {
     let stderr = String::from_utf8_lossy(&result.stderr);
     assert!(stderr.contains("failed to read config file"), "{stderr}");
     assert!(!stderr.contains("synthetic-private-message"), "{stderr}");
+
+    // Single `file:///dev/stdin` reads from the inherited pipe without leaking payload.
+    let mut piped = relaykit()
+        .args([
+            "--debug",
+            "telegram",
+            "send-message",
+            "--chat-id",
+            "1",
+            "--text",
+            "file:///dev/stdin",
+            "--config-file",
+        ])
+        .arg(fixture.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    piped
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"--synthetic-stdin-payload")
+        .unwrap();
+    let piped_out = piped.wait_with_output().unwrap();
+    assert_eq!(piped_out.status.code(), Some(254));
+    let piped_stderr = String::from_utf8_lossy(&piped_out.stderr);
+    assert!(
+        piped_stderr.contains("failed to read config file"),
+        "{piped_stderr}"
+    );
+    assert!(
+        !piped_stderr.contains("synthetic-stdin-payload"),
+        "{piped_stderr}"
+    );
+
+    // Specifying `file:///dev/stdin` twice in one command fails with exit code 252.
+    let mut twice = relaykit()
+        .args([
+            "telegram",
+            "send-message",
+            "--chat-id",
+            "file:///dev/stdin",
+            "--text",
+            "file:///dev/stdin",
+            "--config-file",
+        ])
+        .arg(fixture.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    twice.stdin.take().unwrap().write_all(b"123").unwrap();
+    let twice_out = twice.wait_with_output().unwrap();
+    assert_eq!(twice_out.status.code(), Some(252));
+
+    // Oversized (> 1 MiB) paramfile fails with exit code 252.
+    let big_file = fixture.0.join("oversized.txt");
+    fs::write(&big_file, vec![b'x'; 1024 * 1024 + 1]).unwrap();
+    let big_arg = format!("file://{}", big_file.display());
+    let big_out = relaykit()
+        .args([
+            "telegram",
+            "send-message",
+            "--chat-id",
+            "1",
+            "--text",
+            &big_arg,
+            "--config-file",
+        ])
+        .arg(fixture.path())
+        .output()
+        .unwrap();
+    assert_eq!(big_out.status.code(), Some(252));
+}
+
+#[test]
+fn respects_explicit_rust_log_and_exits_cleanly_on_closed_stdout_pipe() {
+    let fixture = Fixture::new();
+    fixture.write("[telegram]\ntoken = '12345:valid_TOKEN'\n[backend]\ncommand = ['true']\n");
+
+    let explicit_log = relaykit()
+        .env("RUST_LOG", "relaykit=debug")
+        .args(["gateway", "validate-config", "--config-file"])
+        .arg(fixture.path())
+        .output()
+        .unwrap();
+    assert_eq!(explicit_log.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&explicit_log.stderr).contains("parsed arguments"),
+        "expected debug log when RUST_LOG=relaykit=debug without --debug"
+    );
+
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let broken_pipe = relaykit()
+        .env_remove("RUST_LOG")
+        .args([
+            "gateway",
+            "validate-config",
+            "--output",
+            "table",
+            "--config-file",
+        ])
+        .arg(fixture.path())
+        .stdout(Stdio::from(writer))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(broken_pipe.status.code(), Some(0));
+    assert!(
+        broken_pipe.stderr.is_empty(),
+        "unexpected stderr on closed stdout: {}",
+        String::from_utf8_lossy(&broken_pipe.stderr)
+    );
 }

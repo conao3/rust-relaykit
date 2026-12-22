@@ -364,4 +364,106 @@ mod tests {
         assert_eq!(oversized.exit_code(), 252);
         assert!(oversized.message().contains("exceeds"));
     }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn adversarial_text_strategy() -> impl Strategy<Value = String> {
+            prop_oneof![
+                "--[a-zA-Z0-9=_/-]{0,20}",
+                "-[a-zA-Z0-9=_/-]{1,20}",
+                "=[a-zA-Z0-9=_/-]{0,20}",
+                "file://[a-zA-Z0-9._/-]{0,20}",
+                Just("help".to_owned()),
+                Just("--help".to_owned()),
+                Just("--".to_owned()),
+                Just("-".to_owned()),
+                any::<String>(),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                .. ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prepare_parses_arbitrary_send_message_permutations_and_stdin_literals(
+                text_val in adversarial_text_strategy(),
+                chat_num in -1_000_000_000_000i64..1_000_000_000_000i64,
+                thread_num in prop::option::of(1i64..1_000_000i64),
+                inline_chat in any::<bool>(),
+                inline_text in any::<bool>(),
+                use_stdin_for_text in any::<bool>(),
+                debug_pos in 0usize..3,
+                output_fmt in prop_oneof![Just("json"), Just("text"), Just("table")],
+            ) {
+                let root = root_command();
+                let chat_str = chat_num.to_string();
+                let mut raw = vec![OsString::from("relaykit")];
+                if debug_pos == 0 {
+                    raw.push(OsString::from("--debug"));
+                    raw.push(OsString::from(format!("--output={output_fmt}")));
+                }
+                raw.push(OsString::from("telegram"));
+                if debug_pos == 1 {
+                    raw.push(OsString::from("--debug"));
+                    raw.push(OsString::from("--output"));
+                    raw.push(OsString::from(output_fmt));
+                }
+                raw.push(OsString::from("send-message"));
+                if debug_pos == 2 {
+                    raw.push(OsString::from("--debug"));
+                    raw.push(OsString::from("--output"));
+                    raw.push(OsString::from(output_fmt));
+                }
+
+                if inline_chat {
+                    raw.push(OsString::from(format!("--chat-id={chat_str}")));
+                } else {
+                    raw.push(OsString::from("--chat-id"));
+                    raw.push(OsString::from(&chat_str));
+                }
+
+                if let Some(tid) = thread_num {
+                    raw.push(OsString::from("--thread-id"));
+                    raw.push(OsString::from(tid.to_string()));
+                }
+
+                let stdin_bytes = if use_stdin_for_text || text_val.starts_with("file://") {
+                    let arg = "file:///dev/stdin";
+                    if inline_text {
+                        raw.push(OsString::from(format!("--text={arg}")));
+                    } else {
+                        raw.push(OsString::from("--text"));
+                        raw.push(OsString::from(arg));
+                    }
+                    text_val.as_bytes().to_vec()
+                } else {
+                    // Without `file://`, arbitrary leading `-` values require `--text=value`.
+                    if inline_text || text_val.starts_with('-') {
+                        raw.push(OsString::from(format!("--text={text_val}")));
+                    } else {
+                        raw.push(OsString::from("--text"));
+                        raw.push(OsString::from(&text_val));
+                    }
+                    Vec::new()
+                };
+
+                let argv = prepare_with_stdin(&root, raw, &mut Cursor::new(stdin_bytes)).unwrap();
+                let parsed = crate::Cli::try_parse_from(&argv).unwrap();
+                prop_assert!(parsed.debug);
+                let crate::Command::Telegram(crate::TelegramCommand::Send(args)) = parsed.command else {
+                    prop_assert!(false, "unexpected parsed command variant");
+                    unreachable!();
+                };
+                prop_assert_eq!(args.chat_id, chat_str);
+                prop_assert_eq!(args.text, text_val);
+                prop_assert_eq!(args.thread_id, thread_num);
+            }
+        }
+    }
 }
