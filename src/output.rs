@@ -13,7 +13,6 @@ pub enum OutputFormat {
 
 pub struct Response {
     pub value: Value,
-    pub text: Option<String>,
 }
 
 pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<String> {
@@ -25,14 +24,11 @@ pub fn render(title: &str, response: Response, format: OutputFormat) -> Result<S
             out.push('\n');
             out
         }
-        OutputFormat::Text => match response.text {
-            Some(text) => text,
-            None => {
-                let mut out = String::new();
-                text(&value, None, &mut out);
-                out
-            }
-        },
+        OutputFormat::Text => {
+            let mut out = String::new();
+            text(&value, None, &mut out);
+            out
+        }
         OutputFormat::Table => {
             let mut out = String::new();
             table(title, &value, &mut out);
@@ -55,12 +51,59 @@ fn is_scalar(value: &Value) -> bool {
     !matches!(value, Value::Array(_) | Value::Object(_))
 }
 
+fn strip_ansi_csi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            while let Some(&next) = chars.peek() {
+                chars.next();
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_tsv(value: &str) -> String {
+    strip_ansi_csi(value)
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn sanitize_inline(value: &str) -> String {
+    let stripped = strip_ansi_csi(value);
+    let mut out = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 fn line(label: Option<&str>, values: Vec<String>, out: &mut String) {
     let mut fields = Vec::new();
     if let Some(label) = label {
-        fields.push(label.to_uppercase());
+        fields.push(sanitize_tsv(&label.to_uppercase()));
     }
-    fields.extend(values);
+    fields.extend(values.into_iter().map(|value| sanitize_tsv(&value)));
     out.push_str(&fields.join("\t"));
     out.push('\n');
 }
@@ -99,8 +142,8 @@ fn cell_lines(value: &Value) -> Vec<String> {
         Value::Array(items) => items.iter().map(scalar).collect::<Vec<_>>().join("\n"),
         value => scalar(value),
     };
-    let rendered = rendered.replace('\t', "    ");
-    let lines: Vec<String> = rendered.lines().map(str::to_string).collect();
+    let normalized = rendered.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<String> = normalized.lines().map(sanitize_inline).collect();
     if lines.is_empty() {
         vec![String::new()]
     } else {
@@ -113,6 +156,7 @@ fn pad(value: &str, width: usize) -> String {
 }
 
 fn table(title: &str, value: &Value, out: &mut String) {
+    let title = sanitize_inline(title);
     match value {
         Value::Object(map) => {
             let rows: Vec<(String, Vec<String>)> = map
@@ -121,7 +165,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                     is_scalar(value)
                         || matches!(value, Value::Array(items) if items.iter().all(is_scalar))
                 })
-                .map(|(key, value)| (key.clone(), cell_lines(value)))
+                .map(|(key, value)| (sanitize_inline(key), cell_lines(value)))
                 .collect();
             let key_width = rows.iter().map(|(key, _)| key.width()).max().unwrap_or(0);
             let value_width = rows
@@ -139,12 +183,14 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 title,
                 " ".repeat(inner - title.width() - left)
             ));
-            let border = format!(
-                "+{}+{}+\n",
-                "-".repeat(key_width + 2),
-                "-".repeat(value_width + 2)
-            );
-            if !rows.is_empty() {
+            if rows.is_empty() {
+                out.push_str(&format!("+{}+\n", "-".repeat(inner)));
+            } else {
+                let border = format!(
+                    "+{}+{}+\n",
+                    "-".repeat(key_width + 2),
+                    "-".repeat(value_width + 2)
+                );
                 out.push_str(&border);
                 for (key, lines) in &rows {
                     for (index, line) in lines.iter().enumerate() {
@@ -168,7 +214,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
         }
         Value::Array(items) if !items.iter().all(is_scalar) => {
             for item in items {
-                table(title, item, out);
+                table(&title, item, out);
             }
         }
         value => {
@@ -180,7 +226,7 @@ fn table(title: &str, value: &Value, out: &mut String) {
                 .unwrap_or(0)
                 .max(title.width());
             out.push_str(&format!("{}\n", "-".repeat(width + 4)));
-            out.push_str(&format!("| {} |\n", pad(title, width)));
+            out.push_str(&format!("| {} |\n", pad(&title, width)));
             out.push_str(&format!("+{}+\n", "-".repeat(width + 2)));
             for line in lines {
                 out.push_str(&format!("| {} |\n", pad(&line, width)));
@@ -217,5 +263,50 @@ mod tests {
         table("Review", &json!({"Body": "本文\nab"}), &mut out);
         let widths: Vec<usize> = out.lines().map(UnicodeWidthStr::width).collect();
         assert!(widths.windows(2).all(|pair| pair[0] == pair[1]), "{out}");
+    }
+
+    #[test]
+    fn table_closes_empty_and_nested_objects_and_sanitizes_controls() {
+        let empty = render("Empty", Response { value: json!({}) }, OutputFormat::Table).unwrap();
+        let empty_lines: Vec<&str> = empty.lines().collect();
+        assert_eq!(empty_lines.len(), 3, "{empty}");
+        assert!(empty_lines[2].starts_with('+') && empty_lines[2].ends_with('+'));
+        let empty_widths: Vec<usize> = empty_lines.iter().map(|l| l.width()).collect();
+        assert!(empty_widths.windows(2).all(|pair| pair[0] == pair[1]));
+
+        let nested = render(
+            "ValidateConfig",
+            Response {
+                value: json!({"Nested": {"K": "V"}}),
+            },
+            OutputFormat::Table,
+        )
+        .unwrap();
+        let nested_lines: Vec<&str> = nested.lines().collect();
+        assert_eq!(nested_lines.len(), 8, "{nested}");
+        assert!(nested_lines[2].starts_with('+') && nested_lines[2].ends_with('+'));
+        assert!(nested_lines[7].starts_with('+') && nested_lines[7].ends_with('+'));
+        let outer_widths: Vec<usize> = nested_lines[..3].iter().map(|l| l.width()).collect();
+        let inner_widths: Vec<usize> = nested_lines[3..].iter().map(|l| l.width()).collect();
+        assert!(outer_widths.windows(2).all(|pair| pair[0] == pair[1]));
+        assert!(inner_widths.windows(2).all(|pair| pair[0] == pair[1]));
+
+        let dirty = render(
+            "Controls",
+            Response {
+                value: json!({"Body": "first\rsecond\t\x1b[31mred\x1b[0m\x07"}),
+            },
+            OutputFormat::Table,
+        )
+        .unwrap();
+        assert!(!dirty.contains('\r'));
+        assert!(!dirty.contains('\t'));
+        assert!(!dirty.contains('\x1b'));
+        assert!(!dirty.contains('\x07'));
+        let dirty_widths: Vec<usize> = dirty.lines().map(UnicodeWidthStr::width).collect();
+        assert!(
+            dirty_widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "{dirty}"
+        );
     }
 }

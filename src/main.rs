@@ -6,7 +6,10 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 use relaykit::{backend::BackendClient, config::Config, telegram::TelegramClient};
 use serde::Serialize;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
 use tracing_subscriber::{
     EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
 };
@@ -20,7 +23,7 @@ use output::{OutputFormat, Response};
     version,
     about = "Language-neutral communication gateway for AI agents"
 )]
-struct Cli {
+pub(crate) struct Cli {
     /// Output format
     #[arg(long, global = true, help_heading = "Global Options", value_enum, default_value_t = OutputFormat::Json)]
     output: OutputFormat,
@@ -32,7 +35,7 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
-enum Command {
+pub(crate) enum Command {
     /// Run the gateway between the messaging platform and the backend
     #[command(subcommand)]
     Gateway(GatewayCommand),
@@ -42,7 +45,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum GatewayCommand {
+pub(crate) enum GatewayCommand {
     /// Poll Telegram updates, post each normalized event to the backend, and send its replies until interrupted
     #[command(name = "start-gateway")]
     Start(ConfigFileArgs),
@@ -51,33 +54,33 @@ enum GatewayCommand {
 }
 
 #[derive(Subcommand)]
-enum TelegramCommand {
+pub(crate) enum TelegramCommand {
     /// Send one Telegram message
     #[command(name = "send-message")]
     Send(SendMessageArgs),
 }
 
 #[derive(Args)]
-struct ConfigFileArgs {
+pub(crate) struct ConfigFileArgs {
     /// Path of the RelayKit TOML config
     #[arg(long, default_value = "relaykit.toml")]
     config_file: PathBuf,
 }
 
 #[derive(Args)]
-struct SendMessageArgs {
+pub(crate) struct SendMessageArgs {
     /// Path of the RelayKit TOML config
     #[arg(long, default_value = "relaykit.toml")]
     config_file: PathBuf,
     /// Telegram chat ID
     #[arg(long, allow_negative_numbers = true)]
-    chat_id: String,
+    pub(crate) chat_id: String,
     /// Message text
     #[arg(long)]
-    text: String,
+    pub(crate) text: String,
     /// Telegram forum topic ID (message_thread_id)
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
-    thread_id: Option<i64>,
+    pub(crate) thread_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -105,7 +108,7 @@ fn main() {
     let code = match run() {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("error: {error}");
+            let _ = writeln!(io::stderr(), "error: {error}");
             error.exit_code()
         }
     };
@@ -138,6 +141,36 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
         .map_err(|error| other(error.to_string()))
 }
 
+fn build_env_filter(debug: bool, rust_log: Option<&str>) -> Result<EnvFilter> {
+    let explicit = rust_log.map(str::trim).filter(|value| !value.is_empty());
+    if debug {
+        let base = match explicit {
+            Some(spec) => EnvFilter::builder().parse_lossy(spec),
+            None => EnvFilter::default(),
+        };
+        Ok(base.add_directive(
+            "relaykit=debug"
+                .parse()
+                .map_err(|error| other(format!("{error}")))?,
+        ))
+    } else if let Some(spec) = explicit {
+        Ok(EnvFilter::builder().parse_lossy(spec))
+    } else {
+        Ok(EnvFilter::new("relaykit=info"))
+    }
+}
+
+fn write_output(mut writer: impl Write, rendered: &str) -> Result<()> {
+    match writer
+        .write_all(rendered.as_bytes())
+        .and_then(|()| writer.flush())
+    {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(other(format!("failed to write output: {error}"))),
+    }
+}
+
 fn run() -> Result<()> {
     let mut root = Cli::command();
     root.build();
@@ -152,21 +185,13 @@ fn run() -> Result<()> {
         }
     };
 
-    let directive = if cli.debug {
-        "relaykit=debug"
-    } else {
-        "relaykit=info"
-    };
-    let filter = EnvFilter::from_default_env().add_directive(
-        directive
-            .parse()
-            .map_err(|error| other(format!("{error}")))?,
-    );
+    let rust_log = std::env::var(EnvFilter::DEFAULT_ENV).ok();
+    let filter = build_env_filter(cli.debug, rust_log.as_deref())?;
     tracing_subscriber::registry()
         .with(filter)
         .with(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
+                .with_writer(io::stderr)
                 .with_filter(filter_fn(|metadata| {
                     metadata.target() == "relaykit" || metadata.target().starts_with("relaykit::")
                 })),
@@ -204,7 +229,7 @@ fn run() -> Result<()> {
                     &args.text,
                     None,
                 ))
-                .map_err(target_error)?;
+                .map_err(|error| target(format!("{error:#}")))?;
             let report = SendMessageReport {
                 chat_id: args.chat_id,
                 thread_id,
@@ -216,13 +241,43 @@ fn run() -> Result<()> {
             ("send-message", to_value(&report)?)
         }
     };
-    print!(
-        "{}",
-        output::render(
-            &grammar::pascal_case(name),
-            Response { value, text: None },
-            cli.output
-        )?
-    );
-    Ok(())
+
+    let rendered = output::render(&grammar::pascal_case(name), Response { value }, cli.output)?;
+    write_output(io::stdout().lock(), &rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingWriter(io::ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "synthetic io error"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_output_ignores_broken_pipe_and_reports_other_io_errors() {
+        assert!(write_output(FailingWriter(io::ErrorKind::BrokenPipe), "ok\n").is_ok());
+        let err = write_output(FailingWriter(io::ErrorKind::Other), "ok\n").unwrap_err();
+        assert_eq!(err.exit_code(), 255);
+    }
+
+    #[test]
+    fn build_env_filter_preserves_explicit_rust_log_unless_debug_is_set() {
+        let trace_filter = build_env_filter(false, Some("relaykit=trace")).unwrap();
+        assert!(format!("{trace_filter}").contains("trace"));
+
+        let default_filter = build_env_filter(false, None).unwrap();
+        assert!(format!("{default_filter}").contains("info"));
+
+        let debug_filter = build_env_filter(true, Some("relaykit=warn")).unwrap();
+        assert!(format!("{debug_filter}").contains("debug"));
+    }
 }
