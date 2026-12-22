@@ -446,70 +446,9 @@ mod tests {
 
     use crate::{
         config::BackendConfig,
-        test_support::{http_server, response},
+        test_support::{capture_logs, http_server, response},
     };
     use serde_json::json;
-    use std::sync::{Arc, Mutex, Once};
-    use tracing_subscriber::{EnvFilter, layer::SubscriberExt};
-
-    tokio::task_local! {
-        static TASK_LOG_BUFFER: Arc<Mutex<Vec<u8>>>;
-    }
-
-    #[derive(Clone, Copy)]
-    struct TaskLocalWriter;
-
-    struct OptionalBufWriter(Option<Arc<Mutex<Vec<u8>>>>);
-
-    impl std::io::Write for OptionalBufWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if let Some(target) = &self.0 {
-                let mut guard = target.lock().unwrap();
-                for line in buf.split_inclusive(|&byte| byte == b'\n') {
-                    let text = String::from_utf8_lossy(line);
-                    if text.contains("relaykit") {
-                        guard.extend_from_slice(line);
-                    }
-                }
-            }
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TaskLocalWriter {
-        type Writer = OptionalBufWriter;
-
-        fn make_writer(&'a self) -> Self::Writer {
-            let current = TASK_LOG_BUFFER.try_with(Arc::clone).ok();
-            OptionalBufWriter(current)
-        }
-    }
-
-    fn init_test_tracing() {
-        static INIT: Once = Once::new();
-        INIT.call_once(|| {
-            let subscriber = tracing_subscriber::registry()
-                .with(EnvFilter::new("relaykit=debug"))
-                .with(
-                    tracing_subscriber::fmt::layer()
-                        .with_ansi(false)
-                        .with_writer(TaskLocalWriter),
-                );
-            let _ = tracing::subscriber::set_global_default(subscriber);
-        });
-    }
-
-    async fn capture_logs<F: Future>(future: F) -> (F::Output, String) {
-        init_test_tracing();
-        let buffer = Arc::new(Mutex::new(Vec::new()));
-        let output = TASK_LOG_BUFFER.scope(Arc::clone(&buffer), future).await;
-        let text = String::from_utf8_lossy(&buffer.lock().unwrap()).into_owned();
-        (output, text)
-    }
 
     fn update(id: i64, chat: i64) -> Value {
         json!({
