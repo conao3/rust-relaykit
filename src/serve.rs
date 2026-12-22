@@ -130,6 +130,7 @@ async fn send_reply(
         )
         .await
         .map(|_| ())
+        .map_err(Into::into)
 }
 
 #[cfg(test)]
