@@ -204,7 +204,16 @@ fn run() -> Result<()> {
             let (telegram, backend) = load_gateway(&args.config_file)?;
             runtime()?
                 .block_on(relaykit::serve::run(telegram, backend))
-                .map_err(|error| other(format!("{error:#}")))?;
+                .map_err(|error| {
+                    if error
+                        .downcast_ref::<relaykit::telegram::TelegramError>()
+                        .is_some()
+                    {
+                        target_error(error)
+                    } else {
+                        other(format!("{error:#}"))
+                    }
+                })?;
             let report = StartGatewayReport {
                 stopped_by: "SIGINT".to_owned(),
             };
