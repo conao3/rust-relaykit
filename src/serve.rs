@@ -20,6 +20,9 @@ pub async fn run(telegram: TelegramClient, backend: BackendClient) -> Result<()>
 async fn run_gateway(telegram: &TelegramClient, backend: &BackendClient) {
     let mut offset = None;
     let mut backoff = INITIAL_POLL_BACKOFF;
+    if telegram.allows_all_chats() {
+        warn!("telegram.allowed_chats is empty; accepting updates from all chats");
+    }
     info!("relaykit gateway started");
 
     loop {

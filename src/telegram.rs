@@ -63,8 +63,12 @@ impl TelegramClient {
         self.poll_timeout_seconds
     }
 
+    pub fn allows_all_chats(&self) -> bool {
+        self.allowed_chats.is_empty()
+    }
+
     pub fn is_allowed_chat(&self, chat_id: &str) -> bool {
-        self.allowed_chats.is_empty() || self.allowed_chats.iter().any(|allowed| allowed == chat_id)
+        self.allows_all_chats() || self.allowed_chats.iter().any(|allowed| allowed == chat_id)
     }
 
     pub async fn get_updates(&self, offset: Option<i64>) -> Result<Vec<TelegramUpdate>> {
