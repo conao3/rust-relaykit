@@ -1,4 +1,5 @@
 /target
+/lean/.lake
 /.direnv
 /.envrc
 /result

@@ -40,7 +40,7 @@ POST https://api.telegram.org/bot<TOKEN>/getUpdates {"offset":941,"timeout":30,"
 POST https://api.telegram.org/bot<TOKEN>/sendMessage {"chat_id":-1001,"message_thread_id":20,"reply_parameters":{"message_id":123},"text":"hello back"}
 
 # After: your agent receives one normalized JSON event and returns one JSON reply
-<- {"id":"telegram:123","platform":"telegram","chat":{"id":"-1001","kind":"supergroup","title":"Ops","thread_id":"20"},"sender":{"id":"42","username":"alice","display_name":"Alice"},"message":{"id":"123","text":"hello","timestamp":1787518050},"raw":{...}}
+<- {"version":1,"id":"telegram:-1001:123","platform":"telegram","update_id":"941","update_type":"message","chat":{"id":"-1001","kind":"supergroup","title":"Ops","username":null,"thread_id":"20"},"sender":{"id":"42","username":"alice","display_name":"Alice","is_bot":false},"message":{"id":"123","text":"hello","timestamp":1787518050},"raw":{...}}
 -> {"messages":[{"text":"hello back","reply_to_message_id":"123"}]}
 ```
 
@@ -103,7 +103,7 @@ command = ["python3", "agent.py"]
 Backend stdin JSONL:
 
 ```json
-{"id":"telegram:123","platform":"telegram","chat":{"id":"123456","kind":"dm","title":null,"thread_id":null},"sender":null,"message":{"id":"123","text":"hello","timestamp":1787518050},"raw":{"message_id":123,"date":1787518050,"chat":{"id":123456,"type":"private"},"text":"hello"}}
+{"version":1,"id":"telegram:123456:123","platform":"telegram","update_id":"941","update_type":"message","chat":{"id":"123456","kind":"dm","title":null,"username":"alice","thread_id":null},"sender":null,"message":{"id":"123","text":"hello","timestamp":1787518050},"raw":{"message_id":123,"date":1787518050,"chat":{"id":123456,"type":"private"},"text":"hello"}}
 ```
 
 Backend stdout JSONL:
@@ -120,7 +120,7 @@ Validate the config locally before starting the gateway:
 relaykit gateway validate-config --config-file relaykit.toml
 ```
 
-Validation checks the TOML syntax and schema, the token resolved from `token` or `token_env`, `poll_timeout_seconds`, and the backend settings. It doesn't contact Telegram or the HTTP backend, execute `backend.command`, or check whether that executable is installed.
+Validation checks the TOML syntax and schema, the token resolved from `token` or `token_env`, the backend secrets named by `auth_token_env` and `hmac_secret_env`, and the range of every setting. It doesn't contact Telegram or the HTTP backend, read `telegram.state_file`, execute `backend.command`, or check whether that executable is installed.
 
 Start the gateway:
 
@@ -134,6 +134,8 @@ Send a single outbound Telegram message from the command line:
 relaykit telegram send-message --config-file relaykit.toml --chat-id 123456 --text 'hello from relaykit'
 ```
 
+`telegram` commands need only the `[telegram]` section; `[backend]` is optional for them.
+
 ## Configuration
 
 Unknown sections and keys are rejected (`deny_unknown_fields`) so typos such as `allowed_chat` fail closed instead of silently widening access. Config diagnostics report key paths, expected types, and line numbers without printing raw values.
@@ -143,9 +145,28 @@ Unknown sections and keys are rejected (`deny_unknown_fields`) so typos such as 
 | `telegram.token` | `string` (optional) | unset | Bot token (`[A-Za-z0-9:_-]+`). Takes precedence over `telegram.token_env` when non-empty; whitespace-only values fall back to `telegram.token_env`. |
 | `telegram.token_env` | `string` (optional) | unset | Environment variable holding the bot token (must not contain `=` or NUL). Used when `telegram.token` is unset or whitespace-only. |
 | `telegram.allowed_chats` | `array of strings` | `[]` | Incoming chat ID allowlist. When empty, `relaykit` accepts updates from all chats and logs a startup warning. |
+| `telegram.allowed_reply_chats` | `array of strings` | `[]` | Chats other than the source chat that a backend reply may target with `chat_id`. Replies to any other chat are dropped and logged. |
 | `telegram.poll_timeout_seconds` | `integer` | `30` | Telegram `getUpdates` long-poll timeout from `0` through `50` seconds (request deadline adds 10 seconds). |
-| `backend.url` | `string` (optional) | unset | Absolute `http://` or `https://` endpoint URL. Mutually exclusive with `backend.command`. |
+| `telegram.update_types` | `array of strings` | `["message"]` | Update types to receive: `message`, `edited_message`, `channel_post`, `edited_channel_post`. |
+| `telegram.forward_non_text` | `boolean` | `true` | Forward messages that have neither text nor a caption. |
+| `telegram.ignore_bots` | `boolean` | `false` | Drop messages sent by bot accounts. |
+| `telegram.typing_indicator` | `boolean` | `false` | Show the typing indicator in the source chat while the backend runs. |
+| `telegram.split_long_messages` | `boolean` | `true` | Split backend replies longer than 4096 UTF-16 code units. When `false`, such replies are rejected. |
+| `telegram.drop_pending_updates` | `boolean` | `false` | Discard updates that queued up before the gateway started. |
+| `telegram.max_event_age_seconds` | `integer` (optional) | unset | Drop messages older than this when they are received. Edits use the edit time. |
+| `telegram.state_file` | `string` (optional) | unset | JSON file that persists the polling offset. Its directory must exist, and only one gateway may use it. |
+| `backend.url` | `string` (optional) | unset | Absolute `http://` or `https://` endpoint URL. Mutually exclusive with `backend.command`. Plain `http://` to a non-loopback host logs a warning. Redirects are not followed. |
+| `backend.auth_token_env` | `string` (optional) | unset | Environment variable whose value is sent as `Authorization: Bearer <value>`. Requires `backend.url`. |
+| `backend.hmac_secret_env` | `string` (optional) | unset | Environment variable holding the key for [request signatures](#request-signatures). Requires `backend.url`. |
 | `backend.command` | `array of strings` (optional) | unset | Executable and arguments (`argv[0]` must be non-empty; no NUL characters). Mutually exclusive with `backend.url`. |
+| `backend.env` | `table of strings` | `{}` | Environment variables set for `backend.command`. |
+| `backend.inherit_env` | `boolean` | `true` | Pass the environment of `relaykit` to `backend.command`. When `false`, only `PATH` and `backend.env` are passed. |
+| `backend.cwd` | `string` (optional) | unset | Working directory of `backend.command`. Use an absolute executable path or a name on `PATH` with it. |
+| `backend.timeout_seconds` | `integer` | `30` | Deadline for one backend request or subprocess, from `1` through `900` seconds. |
+| `backend.max_concurrency` | `integer` | `1` | Events processed at the same time, from `1` through `64`. |
+| `backend.error_reply` | `string` (optional) | unset | Text sent to the source chat when the backend fails or times out. |
+
+The variable named by `telegram.token_env` is never inherited by `backend.command`. To pass it on deliberately, set it in `backend.env`.
 
 ## CLI
 
@@ -154,13 +175,15 @@ The CLI uses the AWS CLI grammar: `relaykit [global options] <command> <subcomma
 | Command | Parameters | Output |
 |---|---|---|
 | `gateway validate-config` | `--config-file` (default `relaykit.toml`) | `{"Valid": true, "Backend": "http"}` (or `"jsonl"`) |
-| `gateway start-gateway` | `--config-file` (default `relaykit.toml`) | Runs until `SIGINT`, then prints `{"StoppedBy": "SIGINT"}` |
-| `telegram send-message` | `--config-file` (default `relaykit.toml`), `--chat-id`, `--text`, `--thread-id` | `{"ChatId": "...", "ThreadId": null, "MessageId": "..."}` |
+| `gateway start-gateway` | `--config-file` (default `relaykit.toml`) | Runs until `SIGINT` or `SIGTERM`, then prints `{"StoppedBy": "SIGINT"}` (or `"SIGTERM"`) |
+| `telegram send-message` | `--config-file` (default `relaykit.toml`), `--chat-id`, `--text`, `--thread-id`, `--reply-to-message-id`, `--parse-mode HTML\|MarkdownV2\|Markdown`, `--disable-notification` | `{"ChatId": "...", "ThreadId": null, "MessageId": "..."}` |
+| `telegram get-me` | `--config-file` (default `relaykit.toml`) | `{"Id": "...", "Username": "...", "FirstName": "...", "CanJoinGroups": true, "CanReadAllGroupMessages": false}` |
 
 - Every parameter is a named `--kebab-case` option. `relaykit` takes no positional arguments; pass `--text=--value` when an inline value starts with `-`.
 - Any option value starting with `file://` is replaced with the UTF-8 contents of that file (up to 1 MiB), for example `--text file://message.txt`. Use `file:///dev/stdin` at most once per command to read from inherited standard input.
-- Global options: `--output json|text|table` (default `json`), `--debug` (forces `relaykit=debug` on stderr; otherwise `RUST_LOG` is honored when set, defaulting to `relaykit=info`), and `--version`.
-- `help` works at every level: `relaykit help`, `relaykit gateway help`, `relaykit telegram help`, `relaykit gateway validate-config help`, and `relaykit telegram send-message help`.
+- Pass `--no-paramfile` or set `RELAYKIT_NO_PARAMFILE=1` to keep `file://` values literal. Use it whenever `--text` holds untrusted input. An empty value, `0`, or `false` leaves expansion on.
+- Global options: `--output json|text|table` (default `json`), `--debug` (forces `relaykit=debug` on stderr; otherwise `RUST_LOG` is honored when set, defaulting to `relaykit=info`), `--no-paramfile`, and `--version`.
+- `help` works at every level: `relaykit help`, `relaykit gateway help`, `relaykit telegram help`, and every subcommand, such as `relaykit telegram send-message help`.
 - Exit codes: `0` success, `252` CLI syntax or parameter error, `254` config failure, network failure reaching Telegram, or Telegram API rejection, `255` other internal failures.
 
 ## Backend event protocol
@@ -169,18 +192,23 @@ The CLI uses the AWS CLI grammar: `relaykit [global options] <command> <subcomma
 
 ```json
 {
-  "id": "telegram:123",
+  "version": 1,
+  "id": "telegram:123456:123",
   "platform": "telegram",
+  "update_id": "941",
+  "update_type": "message",
   "chat": {
     "id": "123456",
     "kind": "dm",
     "title": null,
+    "username": "alice",
     "thread_id": null
   },
   "sender": {
     "id": "42",
     "username": "alice",
-    "display_name": "Alice"
+    "display_name": "Alice",
+    "is_bot": false
   },
   "message": {
     "id": "123",
@@ -199,12 +227,16 @@ The CLI uses the AWS CLI grammar: `relaykit [global options] <command> <subcomma
 }
 ```
 
-`raw` preserves the original Telegram `message` JSON object untouched (including fields such as `entities`, `photo`, and `reply_to_message`).
+- `version` is the protocol version. New properties can appear within version 1, so ignore properties you don't know.
+- `id` is unique per event: `telegram:{chat_id}:{message_id}`, with `:edit:{update_id}` appended for edits. Use it as an idempotency key.
+- `update_type` is one of the `telegram.update_types` values. `sender` is `null` for channel posts.
+- `raw` preserves the original Telegram message JSON object untouched (including fields such as `entities`, `photo`, and `reply_to_message`).
 
 The backend returns zero or more replies:
 
 ```json
 {
+  "version": 1,
   "messages": [
     {
       "text": "hello back",
@@ -214,21 +246,38 @@ The backend returns zero or more replies:
 }
 ```
 
+`version` is optional. `chat_id`, `thread_id`, and `reply_to_message_id` accept a string or an integer.
+
 An empty or whitespace-only body, HTTP `204 No Content`, `{}`, or `{"messages": []}` sends no reply. Unknown top-level keys in a reply object log a warning naming only the key names without exposing values.
+
+The JSON Schemas are the public contract: [relay-event.v1.schema.json](schemas/relay-event.v1.schema.json) and [relay-reply.v1.schema.json](schemas/relay-reply.v1.schema.json). The crate ships only the `relaykit` binary and has no Rust library API.
+
+### Request signatures
+
+With `backend.hmac_secret_env`, each HTTP request carries two headers:
+
+- `X-Relaykit-Timestamp`: Unix time in seconds when the request was signed.
+- `X-Relaykit-Signature`: `sha256=` followed by the lowercase hex HMAC-SHA256 of `<timestamp>.<raw request body>`.
+
+Recompute the signature over the raw body, compare it in constant time, and reject old timestamps.
 
 ### Delivery and routing
 
-- Replies default to the source event's `chat.id` and `chat.thread_id`. If a reply specifies a different `chat_id`, the source topic isn't inherited; set `thread_id` explicitly to target a forum topic in that chat. `thread_id` and `reply_to_message_id` must be positive 64-bit integers. `telegram.allowed_chats` filters incoming updates only.
+- Replies default to the source event's `chat.id` and `chat.thread_id`. If a reply specifies a different `chat_id`, the source topic isn't inherited; set `thread_id` explicitly to target a forum topic in that chat. `thread_id` and `reply_to_message_id` must be positive 64-bit integers. `telegram.allowed_chats` filters incoming updates only; `telegram.allowed_reply_chats` controls replies to other chats.
+- Replies longer than 4096 UTF-16 code units are split at the last newline in each window, then the last whitespace, then a character boundary. Only the first part carries `reply_to_message_id`.
+- Events from one chat, or one forum topic, run in order. With `backend.max_concurrency` above `1`, different chats and topics run at the same time.
+- Each event is delivered at most once: its offset is claimed, and written to `telegram.state_file` when set, before the backend runs. A crash can lose events that were received but not finished.
+- A state file older than 6 days is ignored because Telegram can restart update IDs after a week without updates. A state file from another bot stops the gateway with exit code `254`.
 - `getUpdates` items are decoded individually: a malformed message entry is logged by `update_id` and skipped while advancing the offset so a bad item can't stall subsequent updates.
 - Poll failures back off exponentially from 2 to 30 seconds and reset after a successful poll. `401 Unauthorized` stops the gateway immediately with exit code `254`. `409 Conflict` logs a dedicated warning when another consumer polls the same bot token. `429 Too Many Requests` honors Telegram's `retry_after` window on polling (capped at 300 seconds) and retries `sendMessage` up to 2 times when `retry_after` is at most 30 seconds.
-- On `SIGINT`, `relaykit` interrupts idle polling or backoff sleeps immediately, waits for any in-flight event dispatch and reply delivery to finish, sends one non-blocking `getUpdates` (`timeout = 0`, `limit = 1`) to acknowledge the last processed offset, and prints `{"StoppedBy": "SIGINT"}`.
+- On `SIGINT` or `SIGTERM`, `relaykit` interrupts idle polling or backoff sleeps immediately, finishes in-flight events and any received events that Telegram won't deliver again, sends one non-blocking `getUpdates` (`timeout = 0`, `limit = 1`) to acknowledge the last processed offset, and exits with status `0`. Allow at least `backend.timeout_seconds` before a supervisor kills the process.
 - Diagnostics and logs omit bot tokens, message text, raw TOML lines, and upstream error `description` strings. Avoid writing secrets to a JSONL backend's stderr.
 
 ## Limitations
 
-- Outbound Telegram messages must contain non-whitespace text and fit within 4096 UTF-16 code units. `relaykit` rejects empty or longer messages locally before calling Telegram and doesn't split oversized messages automatically.
-- Each HTTP backend request and JSONL subprocess execution has a fixed 30-second deadline and a 1 MiB reply limit. Telegram API responses are capped at 16 MiB, and `file://` CLI parameter files are capped at 1 MiB.
-- Events run sequentially in ascending `update_id` order. Non-text Telegram messages without captions arrive with `message.text: null` while keeping all original Telegram fields in `raw`. Non-message updates advance the poll offset without dispatching an event.
+- Outbound Telegram messages must contain non-whitespace text and fit within 4096 UTF-16 code units. `relaykit` rejects empty messages locally. `telegram send-message` also rejects longer text, unless `--parse-mode` is set, in which case Telegram applies the limit after parsing the markup.
+- Each backend reply is limited to 1 MiB. Telegram API responses are capped at 16 MiB, and `file://` CLI parameter files are capped at 1 MiB.
+- Non-text Telegram messages without captions arrive with `message.text: null` while keeping all original Telegram fields in `raw`. Update types outside `telegram.update_types` advance the poll offset without dispatching an event.
 - Exit code `254` is returned whenever configuration loading or validation fails, when Telegram cannot be reached over the network, or when Telegram rejects an API call (including `401 Unauthorized` during gateway polling).
 
 ## Development
@@ -241,6 +290,8 @@ nix develop --command make check
 nix flake check --show-trace
 nix build --no-link
 ```
+
+`lean/` holds Lean 4 specifications with proofs for reply routing, polling offsets, identifier validation, and table layout. `make check` builds the proofs and replays the vectors they generate against the Rust code. After changing a specification, run `make lean-vectors`.
 
 ## Release
 

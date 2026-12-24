@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/conao3/rust-relaykit/master/schemas/relay-reply.v1.schema.json",
+  "title": "relaykit reply, protocol version 1",
+  "description": "Reply returned by a backend. An empty body also means no reply.",
+  "type": "object",
+  "properties": {
+    "version": { "enum": [1, null] },
+    "messages": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "pattern": "\\S" },
+          "chat_id": { "$ref": "#/$defs/chat_id" },
+          "thread_id": { "$ref": "#/$defs/positive_id" },
+          "reply_to_message_id": { "$ref": "#/$defs/positive_id" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "chat_id": {
+      "description": "Defaults to the chat of the event.",
+      "anyOf": [
+        { "type": "string", "pattern": "\\S" },
+        { "type": "integer", "minimum": -9223372036854775808, "maximum": 9223372036854775807 },
+        { "type": "null" }
+      ]
+    },
+    "positive_id": {
+      "anyOf": [
+        { "type": "string", "pattern": "^\\+?0*[1-9][0-9]*$" },
+        { "type": "integer", "minimum": 1, "maximum": 9223372036854775807 },
+        { "type": "null" }
+      ]
+    }
+  }
+}

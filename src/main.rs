@@ -1,9 +1,18 @@
+mod backend;
+mod config;
+#[cfg(test)]
+mod conformance;
 mod error;
 mod grammar;
 mod output;
+mod protocol;
+mod serve;
+mod state;
+mod telegram;
+#[cfg(test)]
+mod test_support;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use relaykit::{backend::BackendClient, config::Config, telegram::TelegramClient};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -14,8 +23,12 @@ use tracing_subscriber::{
     EnvFilter, Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt,
 };
 
+use backend::BackendClient;
+use config::Config;
 use error::{Result, other, target};
 use output::{OutputFormat, Response};
+use serve::{Gateway, GatewayPolicy};
+use telegram::{OutgoingMessage, ParseMode, TelegramClient, TelegramError};
 
 #[derive(Parser)]
 #[command(
@@ -30,6 +43,9 @@ pub(crate) struct Cli {
     /// Print debug logs to stderr
     #[arg(long, global = true, help_heading = "Global Options")]
     debug: bool,
+    /// Pass file:// option values literally instead of reading the file (also RELAYKIT_NO_PARAMFILE=1)
+    #[arg(long, global = true, help_heading = "Global Options")]
+    pub(crate) no_paramfile: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -58,6 +74,8 @@ pub(crate) enum TelegramCommand {
     /// Send one Telegram message
     #[command(name = "send-message")]
     Send(SendMessageArgs),
+    /// Show the bot account that owns the configured token
+    GetMe(ConfigFileArgs),
 }
 
 #[derive(Args)]
@@ -81,6 +99,15 @@ pub(crate) struct SendMessageArgs {
     /// Telegram forum topic ID (message_thread_id)
     #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
     pub(crate) thread_id: Option<i64>,
+    /// Message ID to reply to in the same chat
+    #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+    reply_to_message_id: Option<i64>,
+    /// Telegram markup used to format the text
+    #[arg(long, value_enum)]
+    parse_mode: Option<ParseMode>,
+    /// Deliver the message without a notification sound
+    #[arg(long)]
+    disable_notification: bool,
 }
 
 #[derive(Serialize)]
@@ -93,6 +120,16 @@ struct SendMessageReport {
 
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
+struct GetMeReport {
+    id: String,
+    username: Option<String>,
+    first_name: String,
+    can_join_groups: bool,
+    can_read_all_group_messages: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
 struct ValidateConfigReport {
     valid: bool,
     backend: &'static str,
@@ -101,7 +138,7 @@ struct ValidateConfigReport {
 #[derive(Serialize)]
 #[serde(rename_all = "PascalCase")]
 struct StartGatewayReport {
-    stopped_by: String,
+    stopped_by: &'static str,
 }
 
 fn main() {
@@ -127,11 +164,20 @@ fn load(config_file: &Path) -> Result<Config> {
     Config::load(config_file).map_err(target_error)
 }
 
-fn load_gateway(config_file: &Path) -> Result<(TelegramClient, BackendClient)> {
-    let config = load(config_file)?;
-    let telegram = TelegramClient::from_config(&config.telegram).map_err(target_error)?;
-    let backend = BackendClient::new(config.backend).map_err(target_error)?;
-    Ok((telegram, backend))
+fn load_telegram(config_file: &Path) -> Result<TelegramClient> {
+    TelegramClient::from_config(&load(config_file)?.telegram).map_err(target_error)
+}
+
+fn load_gateway(config_file: &Path) -> Result<Gateway> {
+    let (telegram, backend) = load(config_file)?
+        .into_gateway_parts()
+        .map_err(target_error)?;
+    Ok(Gateway {
+        policy: GatewayPolicy::from_config(&telegram).map_err(target_error)?,
+        telegram: TelegramClient::from_config(&telegram).map_err(target_error)?,
+        backend: BackendClient::new(backend, telegram.token_env.as_deref())
+            .map_err(target_error)?,
+    })
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -201,44 +247,42 @@ fn run() -> Result<()> {
 
     let (name, value) = match cli.command {
         Command::Gateway(GatewayCommand::Start(args)) => {
-            let (telegram, backend) = load_gateway(&args.config_file)?;
-            runtime()?
-                .block_on(relaykit::serve::run(telegram, backend))
+            let gateway = load_gateway(&args.config_file)?;
+            let offset = gateway.policy.load_offset().map_err(target_error)?;
+            let signal = runtime()?
+                .block_on(serve::run(gateway, offset))
                 .map_err(|error| {
-                    if error
-                        .downcast_ref::<relaykit::telegram::TelegramError>()
-                        .is_some()
-                    {
+                    if error.downcast_ref::<TelegramError>().is_some() {
                         target_error(error)
                     } else {
                         other(format!("{error:#}"))
                     }
                 })?;
-            let report = StartGatewayReport {
-                stopped_by: "SIGINT".to_owned(),
-            };
+            let report = StartGatewayReport { stopped_by: signal };
             ("start-gateway", to_value(&report)?)
         }
         Command::Gateway(GatewayCommand::ValidateConfig(args)) => {
-            let (_, backend) = load_gateway(&args.config_file)?;
+            let gateway = load_gateway(&args.config_file)?;
             let report = ValidateConfigReport {
                 valid: true,
-                backend: backend.transport(),
+                backend: gateway.backend.transport(),
             };
             ("validate-config", to_value(&report)?)
         }
         Command::Telegram(TelegramCommand::Send(args)) => {
             let thread_id = args.thread_id.map(|id| id.to_string());
-            let config = load(&args.config_file)?;
-            let telegram = TelegramClient::from_config(&config.telegram).map_err(target_error)?;
+            let reply_to_message_id = args.reply_to_message_id.map(|id| id.to_string());
+            let telegram = load_telegram(&args.config_file)?;
             let message = runtime()?
-                .block_on(telegram.send_message(
-                    &args.chat_id,
-                    thread_id.as_deref(),
-                    &args.text,
-                    None,
-                ))
-                .map_err(|error| target(format!("{error:#}")))?;
+                .block_on(telegram.send_message(&OutgoingMessage {
+                    chat_id: &args.chat_id,
+                    thread_id: thread_id.as_deref(),
+                    text: &args.text,
+                    reply_to_message_id: reply_to_message_id.as_deref(),
+                    parse_mode: args.parse_mode,
+                    disable_notification: args.disable_notification,
+                }))
+                .map_err(|error| target(error.to_string()))?;
             let report = SendMessageReport {
                 chat_id: args.chat_id,
                 thread_id,
@@ -248,6 +292,20 @@ fn run() -> Result<()> {
                 }),
             };
             ("send-message", to_value(&report)?)
+        }
+        Command::Telegram(TelegramCommand::GetMe(args)) => {
+            let telegram = load_telegram(&args.config_file)?;
+            let bot = runtime()?
+                .block_on(telegram.get_me())
+                .map_err(|error| target(error.to_string()))?;
+            let report = GetMeReport {
+                id: bot.id.to_string(),
+                username: bot.username,
+                first_name: bot.first_name,
+                can_join_groups: bot.can_join_groups,
+                can_read_all_group_messages: bot.can_read_all_group_messages,
+            };
+            ("get-me", to_value(&report)?)
         }
     };
 

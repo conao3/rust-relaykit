@@ -1,6 +1,6 @@
 use crate::{
-    config::TelegramConfig,
-    protocol::{ChatKind, ChatRef, MessageRef, RelayEvent, SenderRef},
+    config::{TelegramConfig, UpdateType},
+    protocol::{ChatKind, ChatRef, MessageRef, PROTOCOL_VERSION, RelayEvent, SenderRef},
 };
 use anyhow::{Context, ensure};
 use reqwest::{StatusCode, Url};
@@ -10,6 +10,7 @@ use std::{fmt, time::Duration};
 use tracing::warn;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const CHAT_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_GRACE: Duration = Duration::from_secs(10);
 const MAX_POLL_TIMEOUT_SECONDS: u64 = 50;
@@ -81,6 +82,7 @@ pub struct TelegramClient {
     base_url: Url,
     allowed_chats: Vec<String>,
     poll_timeout_seconds: u64,
+    update_types: Vec<UpdateType>,
     max_response_bytes: usize,
 }
 
@@ -98,6 +100,10 @@ impl TelegramClient {
             config.poll_timeout_seconds <= MAX_POLL_TIMEOUT_SECONDS,
             "telegram.poll_timeout_seconds must be between 0 and {MAX_POLL_TIMEOUT_SECONDS}"
         );
+        ensure!(
+            !config.update_types.is_empty(),
+            "telegram.update_types must not be empty"
+        );
         let token = config.resolve_token()?;
         let base_url = Url::parse(&format!("https://api.telegram.org/bot{token}/"))
             .context("failed to construct Telegram API URL")?;
@@ -111,6 +117,7 @@ impl TelegramClient {
             base_url,
             allowed_chats: config.allowed_chats.clone(),
             poll_timeout_seconds: config.poll_timeout_seconds,
+            update_types: config.update_types.clone(),
             max_response_bytes: MAX_TELEGRAM_RESPONSE_BYTES,
         })
     }
@@ -122,6 +129,7 @@ impl TelegramClient {
             base_url: Url::parse(base_url).unwrap(),
             allowed_chats,
             poll_timeout_seconds: 0,
+            update_types: vec![UpdateType::Message],
             max_response_bytes: MAX_TELEGRAM_RESPONSE_BYTES,
         }
     }
@@ -129,6 +137,12 @@ impl TelegramClient {
     #[cfg(test)]
     pub(crate) fn with_max_response_bytes(mut self, max_response_bytes: usize) -> Self {
         self.max_response_bytes = max_response_bytes;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_update_types(mut self, update_types: &[UpdateType]) -> Self {
+        self.update_types = update_types.to_vec();
         self
     }
 
@@ -147,7 +161,7 @@ impl TelegramClient {
     pub async fn get_updates(&self, offset: Option<i64>) -> TelegramResult<Vec<TelegramUpdate>> {
         let mut payload = json!({
             "timeout": self.poll_timeout_seconds,
-            "allowed_updates": ["message"]
+            "allowed_updates": self.update_types
         });
         if let Some(offset) = offset {
             payload["offset"] = json!(offset);
@@ -155,7 +169,10 @@ impl TelegramClient {
 
         let timeout = Duration::from_secs(self.poll_timeout_seconds) + POLL_GRACE;
         let items: Vec<Value> = self.call("getUpdates", &payload, timeout).await?;
-        Ok(items.into_iter().filter_map(decode_update_value).collect())
+        Ok(items
+            .into_iter()
+            .filter_map(|item| decode_update_value(item, &self.update_types))
+            .collect())
     }
 
     pub async fn acknowledge_offset(&self, offset: i64) -> TelegramResult<()> {
@@ -163,21 +180,45 @@ impl TelegramClient {
             "offset": offset,
             "timeout": 0,
             "limit": 1,
-            "allowed_updates": ["message"]
+            "allowed_updates": self.update_types
         });
         let _: Vec<Value> = self.call("getUpdates", &payload, POLL_GRACE).await?;
         Ok(())
     }
 
-    pub async fn send_message(
-        &self,
-        chat_id: &str,
-        thread_id: Option<&str>,
-        text: &str,
-        reply_to_message_id: Option<&str>,
-    ) -> TelegramResult<Value> {
-        let payload = send_message_payload(chat_id, thread_id, text, reply_to_message_id)?;
+    /// Returns only the most recent pending update, making Telegram forget all earlier ones.
+    pub async fn latest_update(&self) -> TelegramResult<Vec<TelegramUpdate>> {
+        let payload = json!({
+            "offset": -1,
+            "timeout": 0,
+            "limit": 1,
+            "allowed_updates": self.update_types
+        });
+        let items: Vec<Value> = self.call("getUpdates", &payload, POLL_GRACE).await?;
+        Ok(items
+            .into_iter()
+            .filter_map(|item| decode_update_value(item, &self.update_types))
+            .collect())
+    }
+
+    pub async fn send_message(&self, message: &OutgoingMessage<'_>) -> TelegramResult<Value> {
+        let payload = message.payload()?;
         self.call("sendMessage", &payload, REQUEST_TIMEOUT).await
+    }
+
+    pub async fn send_typing(&self, chat_id: &str, thread_id: Option<&str>) -> TelegramResult<()> {
+        let mut payload = json!({ "chat_id": chat_id, "action": "typing" });
+        if let Some(id) = thread_id {
+            payload["message_thread_id"] = json!(telegram_message_id(id, "thread ID")?);
+        }
+        let _: Value = self
+            .call("sendChatAction", &payload, CHAT_ACTION_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn get_me(&self) -> TelegramResult<TelegramBot> {
+        self.call("getMe", &json!({}), REQUEST_TIMEOUT).await
     }
 
     async fn call<T: DeserializeOwned>(
@@ -260,7 +301,7 @@ impl TelegramClient {
     }
 }
 
-fn telegram_message_id(id: &str, label: &str) -> TelegramResult<i64> {
+pub(crate) fn telegram_message_id(id: &str, label: &str) -> TelegramResult<i64> {
     id.parse::<i64>()
         .ok()
         .filter(|&number| number > 0)
@@ -269,38 +310,119 @@ fn telegram_message_id(id: &str, label: &str) -> TelegramResult<i64> {
         })
 }
 
-fn send_message_payload(
-    chat_id: &str,
-    thread_id: Option<&str>,
-    text: &str,
-    reply_to_message_id: Option<&str>,
-) -> TelegramResult<Value> {
-    if chat_id.trim().is_empty() {
-        return Err(TelegramError::InvalidInput(
-            "Telegram chat ID must not be empty".to_owned(),
-        ));
-    }
-    if text.trim().is_empty() {
-        return Err(TelegramError::InvalidInput(
-            "Telegram message text must not be empty".to_owned(),
-        ));
-    }
-    let utf16_len = text.encode_utf16().count();
-    if utf16_len > MAX_MESSAGE_UTF16_UNITS {
-        return Err(TelegramError::InvalidInput(format!(
-            "Telegram message text length ({utf16_len} UTF-16 code units) exceeds {MAX_MESSAGE_UTF16_UNITS}"
-        )));
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, clap::ValueEnum)]
+pub enum ParseMode {
+    #[value(name = "HTML")]
+    #[serde(rename = "HTML")]
+    Html,
+    #[value(name = "MarkdownV2")]
+    MarkdownV2,
+    #[value(name = "Markdown")]
+    Markdown,
+}
 
-    let mut payload = json!({ "chat_id": chat_id, "text": text });
-    if let Some(id) = thread_id {
-        payload["message_thread_id"] = json!(telegram_message_id(id, "thread ID")?);
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutgoingMessage<'a> {
+    pub chat_id: &'a str,
+    pub thread_id: Option<&'a str>,
+    pub text: &'a str,
+    pub reply_to_message_id: Option<&'a str>,
+    pub parse_mode: Option<ParseMode>,
+    pub disable_notification: bool,
+}
+
+impl OutgoingMessage<'_> {
+    fn payload(&self) -> TelegramResult<Value> {
+        if self.chat_id.trim().is_empty() {
+            return Err(TelegramError::InvalidInput(
+                "Telegram chat ID must not be empty".to_owned(),
+            ));
+        }
+        if self.text.trim().is_empty() {
+            return Err(TelegramError::InvalidInput(
+                "Telegram message text must not be empty".to_owned(),
+            ));
+        }
+        // Telegram applies the limit after parsing markup, so only plain text is checked locally.
+        let utf16_len = self.text.encode_utf16().count();
+        if self.parse_mode.is_none() && utf16_len > MAX_MESSAGE_UTF16_UNITS {
+            return Err(TelegramError::InvalidInput(format!(
+                "Telegram message text length ({utf16_len} UTF-16 code units) exceeds {MAX_MESSAGE_UTF16_UNITS}"
+            )));
+        }
+
+        let mut payload = json!({ "chat_id": self.chat_id, "text": self.text });
+        if let Some(id) = self.thread_id {
+            payload["message_thread_id"] = json!(telegram_message_id(id, "thread ID")?);
+        }
+        if let Some(id) = self.reply_to_message_id {
+            payload["reply_parameters"] =
+                json!({ "message_id": telegram_message_id(id, "reply message ID")? });
+        }
+        if let Some(mode) = self.parse_mode {
+            payload["parse_mode"] = json!(mode);
+        }
+        if self.disable_notification {
+            payload["disable_notification"] = json!(true);
+        }
+        Ok(payload)
     }
-    if let Some(id) = reply_to_message_id {
-        payload["reply_parameters"] =
-            json!({ "message_id": telegram_message_id(id, "reply message ID")? });
+}
+
+/// Splits `text` into chunks of at most `limit` UTF-16 code units, preferring the last newline and
+/// then the last whitespace in each window. The separator at a cut is dropped, and so are
+/// whitespace-only chunks, which Telegram rejects.
+pub fn split_message(text: &str, limit: usize) -> Vec<&str> {
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    loop {
+        let mut units = 0;
+        let mut hard = None;
+        let mut newline = None;
+        let mut space = None;
+        for (index, ch) in rest.char_indices() {
+            // A separator directly after a full window still allows a clean cut.
+            if index > 0 && ch == '\n' {
+                newline = Some(index);
+            } else if index > 0 && ch.is_whitespace() {
+                space = Some(index);
+            }
+            units += ch.len_utf16();
+            if units > limit {
+                hard = Some(index.max(if index == 0 { ch.len_utf8() } else { 0 }));
+                break;
+            }
+        }
+        let (chunk, tail) = match hard {
+            None => (rest, ""),
+            Some(hard) => match newline.or(space) {
+                Some(cut) => {
+                    let separator = rest[cut..].chars().next().map_or(0, char::len_utf8);
+                    (&rest[..cut], &rest[cut + separator..])
+                }
+                None => rest.split_at(hard),
+            },
+        };
+        if !chunk.trim().is_empty() {
+            chunks.push(chunk);
+        }
+        if tail.is_empty() {
+            return chunks;
+        }
+        rest = tail;
     }
-    Ok(payload)
+}
+
+/// Bot account returned by `getMe`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TelegramBot {
+    pub id: i64,
+    pub first_name: String,
+    pub username: Option<String>,
+    #[serde(default)]
+    pub can_join_groups: bool,
+    #[serde(default)]
+    pub can_read_all_group_messages: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -357,102 +479,107 @@ impl<T> TelegramResponse<T> {
     }
 }
 
-fn decode_update_value(mut item: Value) -> Option<TelegramUpdate> {
+fn decode_update_value(mut item: Value, update_types: &[UpdateType]) -> Option<TelegramUpdate> {
     let Some(update_id) = item.get("update_id").and_then(Value::as_i64) else {
         warn!("ignoring malformed Telegram update without valid integer update_id");
         return None;
     };
 
-    let raw_message = item
-        .as_object_mut()
-        .and_then(|map| map.remove("message"))
-        .filter(|value| !value.is_null());
-
-    let Some(raw_msg) = raw_message else {
-        return Some(TelegramUpdate {
-            update_id,
-            message: None,
-            raw_message: None,
-        });
-    };
-
-    match serde_json::from_value::<TelegramMessage>(raw_msg.clone()) {
-        Ok(message) => Some(TelegramUpdate {
-            update_id,
-            message: Some(message),
-            raw_message: Some(raw_msg),
-        }),
-        Err(_) => {
-            warn!(update_id, "skipping malformed Telegram message update");
-            Some(TelegramUpdate {
-                update_id,
-                message: None,
-                raw_message: None,
-            })
+    let content = update_types.iter().find_map(|&update_type| {
+        let raw = item.as_object_mut()?.remove(update_type.as_str())?;
+        (!raw.is_null()).then_some((update_type, raw))
+    });
+    let content = content.and_then(|(update_type, raw)| {
+        match serde_json::from_value::<TelegramMessage>(raw.clone()) {
+            Ok(message) => Some(UpdateContent {
+                update_type,
+                message,
+                raw,
+            }),
+            Err(_) => {
+                warn!(update_id, "skipping malformed Telegram message update");
+                None
+            }
         }
-    }
+    });
+    Some(TelegramUpdate { update_id, content })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct TelegramUpdate {
     pub update_id: i64,
-    pub message: Option<TelegramMessage>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    raw_message: Option<Value>,
+    content: Option<UpdateContent>,
+}
+
+#[derive(Debug, Clone)]
+struct UpdateContent {
+    update_type: UpdateType,
+    message: TelegramMessage,
+    raw: Value,
 }
 
 impl TelegramUpdate {
+    #[cfg(test)]
+    pub(crate) fn fixture(update: Value) -> Self {
+        decode_update_value(update, &UpdateType::ALL).unwrap()
+    }
+
     pub fn into_relay_event(self) -> Option<RelayEvent> {
-        let TelegramUpdate {
+        let update_id = self.update_id;
+        let UpdateContent {
+            update_type,
             message,
-            raw_message,
-            ..
-        } = self;
-        let message = message?;
-        let raw =
-            raw_message.unwrap_or_else(|| serde_json::to_value(&message).unwrap_or(Value::Null));
-        let chat_id = message.chat.id.to_string();
-        let thread_id = message.message_thread_id.map(|id| id.to_string());
-        let title = message.chat.title.clone().or(message.chat.username.clone());
-        let sender = message.from.as_ref().map(|from| SenderRef {
-            id: from.id.to_string(),
-            username: from.username.clone(),
-            display_name: from.display_name(),
-        });
-        let text = message.text.clone().or(message.caption.clone());
+            raw,
+        } = self.content?;
+        let chat = message.chat;
+        let mut id = format!("telegram:{}:{}", chat.id, message.message_id);
+        if update_type.is_edit() {
+            // One message can be edited repeatedly; the update ID keeps each edit distinct.
+            id.push_str(&format!(":edit:{update_id}"));
+        }
 
         Some(RelayEvent {
-            id: format!("telegram:{}", message.message_id),
+            version: PROTOCOL_VERSION,
+            id,
             platform: "telegram".to_owned(),
+            update_id: update_id.to_string(),
+            update_type,
             chat: ChatRef {
-                id: chat_id,
-                kind: message.chat.kind(),
-                title,
-                thread_id,
+                id: chat.id.to_string(),
+                kind: chat.kind(),
+                title: chat.title,
+                username: chat.username,
+                thread_id: message.message_thread_id.map(|id| id.to_string()),
             },
-            sender,
+            sender: message.from.map(|from| SenderRef {
+                id: from.id.to_string(),
+                display_name: from.display_name(),
+                username: from.username,
+                is_bot: from.is_bot.unwrap_or(false),
+            }),
             message: MessageRef {
                 id: message.message_id.to_string(),
-                text,
-                timestamp: Some(message.date),
+                text: message.text.or(message.caption),
+                timestamp: Some(message.edit_date.unwrap_or(message.date)),
             },
             raw,
         })
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TelegramMessage {
     pub message_id: i64,
     pub message_thread_id: Option<i64>,
     pub from: Option<TelegramUser>,
     pub date: i64,
+    pub edit_date: Option<i64>,
     pub chat: TelegramChat,
     pub text: Option<String>,
     pub caption: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TelegramUser {
     pub id: i64,
     pub is_bot: Option<bool>,
@@ -472,7 +599,7 @@ impl TelegramUser {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct TelegramChat {
     pub id: i64,
     #[serde(rename = "type")]
@@ -497,6 +624,22 @@ impl TelegramChat {
 mod tests {
     use super::*;
     use crate::test_support::{http_server, response};
+
+    fn send_message_payload(
+        chat_id: &str,
+        thread_id: Option<&str>,
+        text: &str,
+        reply_to_message_id: Option<&str>,
+    ) -> TelegramResult<Value> {
+        OutgoingMessage {
+            chat_id,
+            thread_id,
+            text,
+            reply_to_message_id,
+            ..OutgoingMessage::default()
+        }
+        .payload()
+    }
 
     #[test]
     fn rejects_invalid_routing_ids_before_sending() {
@@ -642,7 +785,7 @@ mod tests {
         assert_eq!(updates.len(), 3);
         assert_eq!(updates[0].update_id, 100);
         assert_eq!(updates[1].update_id, 101);
-        assert!(updates[1].message.is_none());
+        assert!(updates[1].content.is_none());
         assert_eq!(updates[2].update_id, 102);
 
         let first_event = updates
@@ -679,41 +822,150 @@ mod tests {
     }
 
     #[test]
-    fn converts_text_update_to_relay_event() {
-        let update = TelegramUpdate {
-            update_id: 7,
-            message: Some(TelegramMessage {
-                message_id: 42,
-                message_thread_id: Some(56),
-                from: Some(TelegramUser {
-                    id: 100,
-                    is_bot: Some(false),
-                    first_name: Some("Ada".to_owned()),
-                    last_name: Some("Lovelace".to_owned()),
-                    username: Some("ada".to_owned()),
-                }),
-                date: 1_787_518_050,
-                chat: TelegramChat {
-                    id: -1001,
-                    chat_type: "supergroup".to_owned(),
-                    title: Some("Engineering".to_owned()),
-                    username: None,
-                },
-                text: Some("hello".to_owned()),
-                caption: None,
-            }),
-            raw_message: None,
-        };
+    fn adds_parse_mode_and_notification_options() {
+        let long = "a".repeat(MAX_MESSAGE_UTF16_UNITS + 1);
+        for (mode, name) in [
+            (ParseMode::Html, "HTML"),
+            (ParseMode::MarkdownV2, "MarkdownV2"),
+            (ParseMode::Markdown, "Markdown"),
+        ] {
+            let payload = OutgoingMessage {
+                chat_id: "1",
+                text: &long,
+                parse_mode: Some(mode),
+                disable_notification: true,
+                ..OutgoingMessage::default()
+            }
+            .payload()
+            .unwrap();
+            assert_eq!(payload["parse_mode"], name);
+            assert_eq!(payload["disable_notification"], true);
+        }
+    }
 
-        let event = update.into_relay_event().unwrap();
-        assert_eq!(event.id, "telegram:42");
+    #[test]
+    fn splits_at_newlines_then_whitespace_then_character_boundaries() {
+        for (text, limit, expected) in [
+            ("short", 5, vec!["short"]),
+            ("ab cd\nef gh", 9, vec!["ab cd", "ef gh"]),
+            ("abcde\nfgh", 5, vec!["abcde", "fgh"]),
+            ("ab cd ef", 6, vec!["ab cd", "ef"]),
+            ("abcdefgh", 3, vec!["abc", "def", "gh"]),
+            ("a\n  indented", 10, vec!["a", "  indented"]),
+            ("a🦀🦀", 4, vec!["a🦀", "🦀"]),
+            ("🦀🦀", 1, vec!["🦀", "🦀"]),
+            ("abc\n\n\n\n\ndef", 3, vec!["abc", "def"]),
+            ("     ", 2, vec![]),
+        ] {
+            assert_eq!(split_message(text, limit), expected, "{text:?}");
+        }
+    }
+
+    fn decode(update: Value) -> Option<RelayEvent> {
+        decode_update_value(update, &UpdateType::ALL)
+            .unwrap()
+            .into_relay_event()
+    }
+
+    #[test]
+    fn converts_updates_to_versioned_events_with_unique_ids() {
+        let message = json!({
+            "message_id": 42,
+            "message_thread_id": 56,
+            "from": {
+                "id": 100, "is_bot": true,
+                "first_name": "Ada", "last_name": "Lovelace", "username": "ada"
+            },
+            "date": 1_787_518_050,
+            "chat": {"id": -1001, "type": "supergroup", "username": "eng"},
+            "text": "hello"
+        });
+        let event = decode(json!({"update_id": 7, "message": message})).unwrap();
+        assert_eq!(event.version, 1);
+        assert_eq!(event.id, "telegram:-1001:42");
+        assert_eq!(event.update_id, "7");
+        assert_eq!(event.update_type, UpdateType::Message);
         assert_eq!(event.chat.id, "-1001");
         assert_eq!(event.chat.kind, ChatKind::Supergroup);
+        assert_eq!(event.chat.title, None);
+        assert_eq!(event.chat.username.as_deref(), Some("eng"));
         assert_eq!(event.chat.thread_id.as_deref(), Some("56"));
-        assert_eq!(
-            event.sender.unwrap().display_name.as_deref(),
-            Some("Ada Lovelace")
-        );
+        let sender = event.sender.unwrap();
+        assert_eq!(sender.display_name.as_deref(), Some("Ada Lovelace"));
+        assert!(sender.is_bot);
         assert_eq!(event.message.text.as_deref(), Some("hello"));
+
+        let mut edited = message.clone();
+        edited["edit_date"] = json!(1_787_518_099);
+        let edit = decode(json!({"update_id": 8, "edited_message": edited})).unwrap();
+        assert_eq!(edit.id, "telegram:-1001:42:edit:8");
+        assert_eq!(edit.update_type, UpdateType::EditedMessage);
+        assert_eq!(edit.message.timestamp, Some(1_787_518_099));
+
+        let post = decode(json!({"update_id": 9, "channel_post": {
+            "message_id": 1, "date": 1, "chat": {"id": -5, "type": "channel", "title": "News"}
+        }}))
+        .unwrap();
+        assert_eq!(post.update_type, UpdateType::ChannelPost);
+        assert_eq!(post.chat.title.as_deref(), Some("News"));
+        assert!(post.sender.is_none());
+    }
+
+    #[tokio::test]
+    async fn requests_configured_update_types_and_ignores_others() {
+        let body = json!({"ok": true, "result": [
+            {"update_id": 1, "message": {"message_id": 1, "date": 1, "chat": {"id": 1, "type": "private"}}}
+        ]});
+        let (url, server) = http_server(vec![response("200 OK", &body.to_string())]);
+        let client = TelegramClient::local_fixture(&url, Vec::new())
+            .with_update_types(&[UpdateType::ChannelPost]);
+        let updates = client.latest_update().await.unwrap();
+        assert!(updates[0].content.is_none());
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].1["allowed_updates"], json!(["channel_post"]));
+        assert_eq!(requests[0].1["offset"], -1);
+    }
+
+    #[tokio::test]
+    async fn get_me_decodes_the_bot_account() {
+        let (url, server) = http_server(vec![response(
+            "200 OK",
+            r#"{"ok":true,"result":{"id":5,"is_bot":true,"first_name":"Relay","username":"relay_bot","can_join_groups":true}}"#,
+        )]);
+        let bot = TelegramClient::local_fixture(&url, Vec::new())
+            .get_me()
+            .await
+            .unwrap();
+        assert_eq!(server.join().unwrap()[0].0, "/getMe");
+        assert_eq!((bot.id, bot.first_name.as_str()), (5, "Relay"));
+        assert_eq!(bot.username.as_deref(), Some("relay_bot"));
+        assert!(bot.can_join_groups && !bot.can_read_all_group_messages);
+    }
+
+    mod pbt {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 256,
+                failure_persistence: None,
+                .. ProptestConfig::default()
+            })]
+
+            #[test]
+            fn split_message_bounds_chunks_and_keeps_all_visible_text(
+                text in "[a-c \n🦀]{0,80}",
+                limit in 2usize..20,
+            ) {
+                let chunks = split_message(&text, limit);
+                for chunk in &chunks {
+                    prop_assert!(chunk.encode_utf16().count() <= limit);
+                    prop_assert!(!chunk.trim().is_empty());
+                }
+                let visible = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+                prop_assert_eq!(visible(&chunks.concat()), visible(&text));
+            }
+        }
     }
 }

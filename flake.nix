@@ -48,11 +48,22 @@
 
           checks.package = self'.packages.default;
 
+          checks.lean = pkgs.runCommand "relaykit-lean" { nativeBuildInputs = [ pkgs.lean4 ]; } ''
+            cp -r ${./lean} lean
+            chmod -R u+w lean
+            cd lean
+            lake build
+            lake env lean --run Vectors.lean > vectors.json
+            diff ${./tests/fixtures/lean-vectors.json} vectors.json
+            touch $out
+          '';
+
           devShells.default = pkgs.mkShell {
             packages = with pkgs; [
               cargo
               clippy
               gnumake
+              lean4
               pkg-config
               rust-analyzer
               rustc

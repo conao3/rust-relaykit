@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/conao3/rust-relaykit/master/schemas/relay-event.v1.schema.json",
+  "title": "relaykit event, protocol version 1",
+  "description": "Event sent to a backend. Consumers must ignore properties they do not know.",
+  "type": "object",
+  "required": ["version", "id", "platform", "update_id", "update_type", "chat", "sender", "message", "raw"],
+  "properties": {
+    "version": { "const": 1 },
+    "id": {
+      "description": "Unique event ID, suitable as an idempotency key.",
+      "type": "string",
+      "pattern": "^telegram:-?[0-9]+:-?[0-9]+(:edit:-?[0-9]+)?$"
+    },
+    "platform": { "const": "telegram" },
+    "update_id": { "type": "string", "pattern": "^-?[0-9]+$" },
+    "update_type": { "enum": ["message", "edited_message", "channel_post", "edited_channel_post"] },
+    "chat": {
+      "type": "object",
+      "required": ["id", "kind", "title", "username", "thread_id"],
+      "properties": {
+        "id": { "type": "string" },
+        "kind": { "enum": ["dm", "group", "supergroup", "channel", "unknown"] },
+        "title": { "type": ["string", "null"] },
+        "username": { "type": ["string", "null"] },
+        "thread_id": { "type": ["string", "null"] }
+      }
+    },
+    "sender": {
+      "type": ["object", "null"],
+      "required": ["id", "username", "display_name", "is_bot"],
+      "properties": {
+        "id": { "type": "string" },
+        "username": { "type": ["string", "null"] },
+        "display_name": { "type": ["string", "null"] },
+        "is_bot": { "type": "boolean" }
+      }
+    },
+    "message": {
+      "type": "object",
+      "required": ["id", "text", "timestamp"],
+      "properties": {
+        "id": { "type": "string" },
+        "text": { "description": "Text or caption; null for other content.", "type": ["string", "null"] },
+        "timestamp": { "description": "Unix time of the message, or of the edit.", "type": ["integer", "null"] }
+      }
+    },
+    "raw": { "description": "Original Telegram message object.", "type": "object" }
+  }
+}

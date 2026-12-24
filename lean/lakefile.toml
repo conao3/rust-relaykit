@@ -1,0 +1,8 @@
+name = "relaykit"
+defaultTargets = ["Relaykit"]
+
+[leanOptions]
+warningAsError = true
+
+[[lean_lib]]
+name = "Relaykit"

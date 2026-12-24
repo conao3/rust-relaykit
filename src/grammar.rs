@@ -116,28 +116,58 @@ fn can_consume_value(arg: &Arg, range: &ValueRange, value: &str) -> bool {
             .any(|possible| possible.matches(value, false))
 }
 
-/// Expands `file://` values and rewrites a trailing `help` subcommand token into `--help`.
+pub const NO_PARAMFILE_ENV: &str = "RELAYKIT_NO_PARAMFILE";
+const NO_PARAMFILE_FLAG: &str = "no-paramfile";
+
+/// Any value other than an empty string, `0`, or `false` disables `file://` expansion.
+fn env_disables_paramfile(value: Option<OsString>) -> bool {
+    value.is_some_and(|value| {
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+    })
+}
+
+/// Expands `file://` values unless disabled, and rewrites a trailing `help` subcommand token into
+/// `--help`.
 pub fn prepare(root: &Command, raw: Vec<OsString>) -> Result<Vec<String>> {
-    prepare_with_stdin(root, raw, &mut io::stdin().lock())
+    let expand = !env_disables_paramfile(std::env::var_os(NO_PARAMFILE_ENV));
+    prepare_with_stdin(root, raw, &mut io::stdin().lock(), expand)
 }
 
 pub(crate) fn prepare_with_stdin<R: Read>(
     root: &Command,
     raw: Vec<OsString>,
     stdin: &mut R,
+    expand: bool,
 ) -> Result<Vec<String>> {
-    let mut tokens = raw
+    let raw = raw
         .into_iter()
         .map(|token| {
             token
                 .into_string()
                 .map_err(|_| parameter("argument is not UTF-8"))
         })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .peekable();
-    let mut argv = tokens.next().into_iter().collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
+    // The flag can follow the values it protects, so find it before reading any file.
+    let (argv, disabled) = rewrite(root, raw.clone(), &mut |_| Ok(None))?;
+    if disabled || !expand {
+        return Ok(argv);
+    }
     let mut stdin_consumed = false;
+    let (argv, _) = rewrite(root, raw, &mut |value| {
+        expand_file_value_with(value, &mut stdin_consumed, stdin)
+    })?;
+    Ok(argv)
+}
+
+/// Rewrites `raw` and reports whether `--no-paramfile` occurs in option position.
+fn rewrite(
+    root: &Command,
+    raw: Vec<String>,
+    expand_value: &mut dyn FnMut(&str) -> Result<Option<String>>,
+) -> Result<(Vec<String>, bool)> {
+    let mut tokens = raw.into_iter().peekable();
+    let mut no_paramfile = false;
+    let mut argv = tokens.next().into_iter().collect::<Vec<_>>();
     let mut command = root;
     let mut saw_command_arg = false;
 
@@ -152,13 +182,14 @@ pub(crate) fn prepare_with_stdin<R: Read>(
                 .split_once('=')
                 .map_or((long, None), |(name, value)| (name, Some(value)));
             if let Some(arg) = find_long(command, name) {
+                no_paramfile |= name == NO_PARAMFILE_FLAG;
                 if !arg.is_global_set() {
                     saw_command_arg = true;
                 }
                 let range = value_range(arg);
                 if range.takes_values() {
                     if let Some(value) = inline {
-                        let expanded = expand_file_value_with(value, &mut stdin_consumed, stdin)?;
+                        let expanded = expand_value(value)?;
                         let final_value = expanded.as_deref().unwrap_or(value);
                         argv.push(format!("--{name}={final_value}"));
                         continue;
@@ -174,7 +205,7 @@ pub(crate) fn prepare_with_stdin<R: Read>(
                             .is_some_and(|value| can_consume_value(arg, &range, value))
                     {
                         let value = tokens.next().expect("peeked value token");
-                        let expanded = expand_file_value_with(&value, &mut stdin_consumed, stdin)?;
+                        let expanded = expand_value(&value)?;
                         if attached || expanded.is_some() {
                             // Keep expanded values attached to their own option even when the
                             // file begins with dashes or equals "help".
@@ -210,7 +241,7 @@ pub(crate) fn prepare_with_stdin<R: Read>(
         }
         argv.push(token);
     }
-    Ok(argv)
+    Ok((argv, no_paramfile))
 }
 
 #[cfg(test)]
@@ -258,7 +289,8 @@ mod tests {
             ),
         ] {
             let prepared =
-                prepare_with_stdin(&root, to_os(input), &mut Cursor::new(Vec::new())).unwrap();
+                prepare_with_stdin(&root, to_os(input), &mut Cursor::new(Vec::new()), true)
+                    .unwrap();
             assert_eq!(prepared, expected);
         }
     }
@@ -278,6 +310,7 @@ mod tests {
                 "help",
             ]),
             &mut Cursor::new(Vec::new()),
+            true,
         )
         .unwrap();
         let cli = crate::Cli::try_parse_from(&argv).unwrap();
@@ -297,6 +330,7 @@ mod tests {
                 "--text=--foo",
             ]),
             &mut Cursor::new(Vec::new()),
+            true,
         )
         .unwrap();
         let inline_cli = crate::Cli::try_parse_from(&inline_argv).unwrap();
@@ -323,6 +357,7 @@ mod tests {
                 "file:///dev/stdin",
             ]),
             &mut Cursor::new(b"hello from stdin".to_vec()),
+            true,
         )
         .unwrap();
         let cli = crate::Cli::try_parse_from(&argv).unwrap();
@@ -343,6 +378,7 @@ mod tests {
                 "file:///dev/stdin",
             ]),
             &mut Cursor::new(b"123".to_vec()),
+            true,
         )
         .unwrap_err();
         assert_eq!(twice.exit_code(), 252);
@@ -359,10 +395,46 @@ mod tests {
                 "file:///dev/stdin",
             ]),
             &mut Cursor::new(vec![b'a'; MAX_PARAM_FILE_BYTES + 1]),
+            true,
         )
         .unwrap_err();
         assert_eq!(oversized.exit_code(), 252);
         assert!(oversized.message().contains("exceeds"));
+    }
+
+    #[test]
+    fn no_paramfile_keeps_file_values_literal_in_any_position() {
+        let root = root_command();
+        let value = "file:///nonexistent/relaykit";
+        let send = ["telegram", "send-message", "--chat-id", "1", "--text"];
+        let run = |args: Vec<&str>, expand| {
+            prepare_with_stdin(&root, to_os(&args), &mut Cursor::new(Vec::new()), expand)
+        };
+        let base = [&["relaykit"][..], &send, &[value]].concat();
+        for args in [
+            [&["relaykit", "--no-paramfile"][..], &send, &[value]].concat(),
+            [&base[..], &["--no-paramfile"]].concat(),
+        ] {
+            assert_eq!(run(args.clone(), true).unwrap(), args);
+            assert!(crate::Cli::try_parse_from(&args).unwrap().no_paramfile);
+        }
+        assert_eq!(run(base.clone(), false).unwrap(), base);
+
+        // The flag spelled inside a value slot is message text, not an option.
+        let inline = [
+            "relaykit",
+            "telegram",
+            "send-message",
+            "--text=--no-paramfile",
+            "--chat-id",
+            value,
+        ];
+        assert_eq!(run(inline.to_vec(), true).unwrap_err().exit_code(), 252);
+
+        for (value, disabled) in [("", false), ("0", false), ("FALSE", false), ("1", true)] {
+            assert_eq!(env_disables_paramfile(Some(value.into())), disabled);
+        }
+        assert!(!env_disables_paramfile(None));
     }
 
     mod pbt {
@@ -453,7 +525,7 @@ mod tests {
                     Vec::new()
                 };
 
-                let argv = prepare_with_stdin(&root, raw, &mut Cursor::new(stdin_bytes)).unwrap();
+                let argv = prepare_with_stdin(&root, raw, &mut Cursor::new(stdin_bytes), true).unwrap();
                 let parsed = crate::Cli::try_parse_from(&argv).unwrap();
                 prop_assert!(parsed.debug);
                 let crate::Command::Telegram(crate::TelegramCommand::Send(args)) = parsed.command else {

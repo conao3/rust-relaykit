@@ -225,6 +225,7 @@ fn supports_help_at_every_command_level_and_version_flag() {
         &["telegram", "help"][..],
         &["gateway", "validate-config", "help"][..],
         &["telegram", "send-message", "help"][..],
+        &["telegram", "get-me", "help"][..],
     ] {
         let out = relaykit().args(args).output().unwrap();
         assert_eq!(out.status.code(), Some(0), "failed for {args:?}");
@@ -396,4 +397,116 @@ fn respects_explicit_rust_log_and_exits_cleanly_on_closed_stdout_pipe() {
         "unexpected stderr on closed stdout: {}",
         String::from_utf8_lossy(&broken_pipe.stderr)
     );
+}
+
+/// Sends every request to a closed local port, so no test reaches Telegram.
+fn offline(command: &mut Command) -> &mut Command {
+    for name in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        command.env(name, "http://127.0.0.1:1");
+    }
+    command.env_remove("NO_PROXY").env_remove("no_proxy")
+}
+
+#[test]
+fn telegram_commands_do_not_need_a_backend_section() {
+    let fixture = Fixture::new();
+    fixture.write("[telegram]\ntoken = '1:synthetic-marker'\n");
+    for args in [
+        &["telegram", "get-me"][..],
+        &[
+            "telegram",
+            "send-message",
+            "--chat-id",
+            "1",
+            "--text",
+            "<b>hi</b>",
+            "--reply-to-message-id",
+            "5",
+            "--parse-mode",
+            "HTML",
+            "--disable-notification",
+        ][..],
+    ] {
+        let result = offline(&mut relaykit())
+            .args(args)
+            .arg("--config-file")
+            .arg(fixture.path())
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(254));
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains("connection failed"), "{stderr}");
+        assert!(!stderr.contains("synthetic-marker"), "{stderr}");
+    }
+}
+
+#[test]
+fn no_paramfile_flag_and_variable_keep_file_values_literal() {
+    let fixture = Fixture::new();
+    let run = |flag: bool, variable: Option<&str>| {
+        let mut command = relaykit();
+        command.env_remove("RELAYKIT_NO_PARAMFILE");
+        if let Some(value) = variable {
+            command.env("RELAYKIT_NO_PARAMFILE", value);
+        }
+        command.args([
+            "telegram",
+            "send-message",
+            "--chat-id",
+            "1",
+            "--text",
+            "file:///nonexistent/relaykit",
+        ]);
+        if flag {
+            command.arg("--no-paramfile");
+        }
+        command
+            .arg("--config-file")
+            .arg(fixture.path())
+            .output()
+            .unwrap()
+            .status
+            .code()
+    };
+    // 252 is a failed file read; 254 is the absent config, reached with the literal value.
+    assert_eq!(run(false, None), Some(252));
+    assert_eq!(run(false, Some("0")), Some(252));
+    assert_eq!(run(false, Some("1")), Some(254));
+    assert_eq!(run(true, None), Some(254));
+}
+
+#[cfg(unix)]
+#[test]
+fn stops_cleanly_and_reports_the_signal() {
+    use std::io::{BufRead, BufReader};
+    let fixture = Fixture::new();
+    fixture.write("[telegram]\ntoken = '1:synthetic-marker'\n[backend]\ncommand = ['true']\n");
+    for signal in ["INT", "TERM"] {
+        let mut child = offline(&mut relaykit())
+            .env("RUST_LOG", "relaykit=info")
+            .args(["gateway", "start-gateway", "--config-file"])
+            .arg(fixture.path())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        while !line.contains("gateway started") {
+            line.clear();
+            assert_ne!(stderr.read_line(&mut line).unwrap(), 0);
+        }
+        let killed = Command::new("sh")
+            .args(["-c", &format!("kill -{signal} {}", child.id())])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!({"StoppedBy": format!("SIG{signal}")})
+        );
+    }
 }
