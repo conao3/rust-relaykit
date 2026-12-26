@@ -1,5 +1,5 @@
 use crate::{
-    config::{BackendConfig, resolve_env},
+    config::{BackendConfig, resolve_env, sanitize_key},
     protocol::{PROTOCOL_VERSION, RelayEvent, RelayReplyBatch},
     telegram::MAX_MESSAGE_UTF16_UNITS,
 };
@@ -324,13 +324,6 @@ fn format_reply_error(context: &'static str, error: &serde_json::Error) -> anyho
     )
 }
 
-fn sanitize_key_name(key: &str) -> String {
-    key.chars()
-        .take(64)
-        .map(|ch| if ch.is_control() { '?' } else { ch })
-        .collect()
-}
-
 fn parse_reply(bytes: &[u8], context: &'static str) -> Result<RelayReplyBatch> {
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(RelayReplyBatch::default());
@@ -342,7 +335,7 @@ fn parse_reply(bytes: &[u8], context: &'static str) -> Result<RelayReplyBatch> {
         let unknown_keys: Vec<String> = map
             .keys()
             .filter(|key| !matches!(key.as_str(), "messages" | "version"))
-            .map(|key| sanitize_key_name(key))
+            .map(|key| sanitize_key(key))
             .collect();
         if !unknown_keys.is_empty() {
             if map.contains_key("messages") {
@@ -534,6 +527,11 @@ async fn exchange_jsonl(guard: &mut ProcessGroupGuard, input: Vec<u8>) -> Result
             .read_to_end(&mut output)
             .await
             .context("failed to read relay reply JSONL from backend")?;
+        // Fail here: a child blocked on the undrained rest of its output would never exit.
+        ensure!(
+            output.len() <= MAX_REPLY_BYTES,
+            "JSONL backend output exceeds {MAX_REPLY_BYTES} bytes"
+        );
         Ok::<Vec<u8>, anyhow::Error>(output)
     };
     tokio::pin!(read_task);
@@ -574,14 +572,11 @@ async fn exchange_jsonl(guard: &mut ProcessGroupGuard, input: Vec<u8>) -> Result
         Ok::<std::process::ExitStatus, anyhow::Error>(status)
     };
 
-    let (write_res, status_res) = tokio::join!(write_fut, wait_fut);
-    let status = status_res?;
+    // A read or wait error must also stop the write, which can block on a child that does not
+    // read. A write error is judged only after the exit status is known.
+    let (write_res, status) = tokio::try_join!(async { Ok(write_fut.await) }, wait_fut)?;
     let output = collected_output.unwrap_or_default();
 
-    ensure!(
-        output.len() <= MAX_REPLY_BYTES,
-        "JSONL backend output exceeds {MAX_REPLY_BYTES} bytes"
-    );
     ensure!(
         status.success(),
         "JSONL backend command exited with {status}"
@@ -748,6 +743,25 @@ mod tests {
             } else {
                 assert!(result.unwrap_err().to_string().contains("output exceeds"));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_replies_before_the_deadline() {
+        let command = format!("exec head -c {} /dev/zero", 2 * MAX_REPLY_BYTES);
+        for text_bytes in [0, MAX_REPLY_BYTES] {
+            let mut event = event();
+            event.message.text = Some("x".repeat(text_bytes));
+            // The backend deadline is 30 seconds, and the child never reads the event.
+            let error = timeout(
+                Duration::from_secs(10),
+                jsonl_backend(&command).dispatch(&event),
+            )
+            .await
+            .expect("oversized reply waited for the deadline")
+            .unwrap_err()
+            .to_string();
+            assert!(error.contains("output exceeds"), "{error}");
         }
     }
 

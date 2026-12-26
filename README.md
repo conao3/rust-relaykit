@@ -175,7 +175,7 @@ command = ["python3", "agent.py"]
 
 The gateway verifies Slack's HMAC-SHA256 signature, answers URL verification, and relays ordinary message events. Bot messages and messages with a subtype are ignored. The event ID is `slack:{event_id}`, `update_id` is the Slack event ID, and `raw` contains the inner event. The gateway preserves `ts` and `thread_ts` as strings in `message.id` and `chat.thread_id`. For `chat.postMessage`, the first available value among the reply's `thread_id`, the source thread, and `reply_to_message_id` selects the thread root. Omit all three for a channel post. HTTP 429 responses permit two retries with a valid `Retry-After` of up to 60 seconds.
 
-Both webhooks use `update_type: "message"` and restrict replies to the source chat. They acknowledge before backend processing and remember up to 16,384 event IDs for ten minutes in memory. A full cache returns HTTP 503 for new events. Use the event ID for backend deduplication across restarts. A crash can lose acknowledged work. Set `backend.max_concurrency = 1` for serial processing. Higher values can process events from the same thread concurrently.
+Both webhooks use `update_type: "message"` and restrict replies to the source chat. They acknowledge before backend processing and remember up to 16,384 event IDs for ten minutes in memory. Up to 128 acknowledged events can wait or run at once. A full queue or a full cache returns HTTP 503 for new events, which are not remembered and can be sent again. Use the event ID for backend deduplication across restarts. A crash can lose acknowledged work. Set `backend.max_concurrency = 1` for serial processing. Higher values can process events from the same thread concurrently.
 
 ## Configuration
 

@@ -517,6 +517,69 @@ fn stops_cleanly_and_reports_the_signal() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn webhook_gateway_survives_descriptor_exhaustion() {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        net::TcpStream,
+        time::Duration,
+    };
+    struct Gateway(std::process::Child);
+    impl Drop for Gateway {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = Fixture::new();
+    fixture.write(&format!(
+        "[discord]\nlisten='127.0.0.1:0'\npublic_key='{}'\n[backend]\ncommand = ['true']\n",
+        "ff".repeat(32)
+    ));
+    let mut gateway = Gateway(
+        Command::new("sh")
+            .args(["-c", "ulimit -n 24; exec \"$@\"", "sh"])
+            .arg(env!("CARGO_BIN_EXE_relaykit"))
+            .args(["gateway", "start-gateway", "--config-file"])
+            .arg(fixture.path())
+            .env("RUST_LOG", "relaykit=info")
+            .env("NO_COLOR", "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stderr = BufReader::new(gateway.0.stderr.take().unwrap());
+    let mut wait_for = |expected: &str| {
+        let mut line = String::new();
+        while !line.contains(expected) {
+            line.clear();
+            assert_ne!(stderr.read_line(&mut line).unwrap(), 0, "{expected}");
+        }
+        line
+    };
+    let line = wait_for("gateway started");
+    let address = line.split_once("listen=").unwrap().1.trim();
+    let idle: Vec<_> = (0..24)
+        .map(|_| TcpStream::connect(address).unwrap())
+        .collect();
+    wait_for("failed to accept webhook connection");
+    drop(idle);
+
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"POST / HTTP/1.1\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    assert!(reply.starts_with("HTTP/1.1 401"), "{reply}");
+    assert!(gateway.0.try_wait().unwrap().is_none());
+}
+
 #[test]
 fn validates_webhook_frontends_offline_and_rejects_mixed_platforms() {
     let fixture = Fixture::new();

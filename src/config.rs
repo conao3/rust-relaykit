@@ -158,7 +158,8 @@ fn format_span_line(content: &str, span: Option<Range<usize>>) -> String {
     })
 }
 
-fn sanitize_key(key: &str) -> String {
+/// Bounds an untrusted key name and removes control characters for logs and errors.
+pub(crate) fn sanitize_key(key: &str) -> String {
     key.chars()
         .take(64)
         .map(|ch| if ch.is_control() { '?' } else { ch })
@@ -493,8 +494,7 @@ command = ["python3", "agent.py"]
 
     #[test]
     fn key_tables_accept_every_documented_key() {
-        let config = parse_config_str(
-            r#"
+        let example = r#"
 [telegram]
 token = "1:a"
 token_env = "TOKEN"
@@ -521,10 +521,12 @@ cwd = "/"
 timeout_seconds = 900
 max_concurrency = 8
 error_reply = "sorry"
-"#,
-            Path::new("relaykit.toml"),
-        )
-        .unwrap();
+"#;
+        assert_eq!(
+            describe_schema_error(&toml::from_str(example).unwrap()),
+            None
+        );
+        let config = parse_config_str(example, Path::new("relaykit.toml")).unwrap();
         assert_eq!(
             config.telegram.as_ref().unwrap().update_types,
             UpdateType::ALL

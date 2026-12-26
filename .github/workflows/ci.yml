@@ -17,7 +17,7 @@ env:
   RUST_TEST_THREADS: "2"
 
 jobs:
-  ci:
+  workspace:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -27,9 +27,18 @@ jobs:
       - uses: cachix/install-nix-action@v32.1.1
       - name: Check workspace
         run: nix develop --command make check
+      - name: Package crate
+        run: nix develop --command cargo package --locked
+
+  flake:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.1
       - name: Check flake
         run: nix flake check --show-trace
       - name: Build package
         run: nix build --no-link
-      - name: Package crate
-        run: nix develop --command cargo package --locked

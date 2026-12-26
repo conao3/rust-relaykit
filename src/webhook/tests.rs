@@ -3,7 +3,7 @@ use crate::{
     config::BackendConfig,
     discord::Discord,
     slack::Slack,
-    test_support::{MockHttpServer, http_server, response},
+    test_support::{MockHttpServer, capture_logs, http_server, response},
 };
 use aws_lc_rs::{
     hmac,
@@ -63,7 +63,10 @@ async fn request<F: Frontend>(
         .headers(headers)
         .json(body);
     let (res, ()) = tokio::join!(req.send(), async {
-        server.handle(listener.accept().await.unwrap().0).await
+        let stream = listener.accept().await.unwrap().0;
+        if let Some(accepted) = server.handle(stream).await {
+            server.deliver(accepted).await;
+        }
     });
     let res = res.unwrap();
     assert_eq!(res.status(), status);
@@ -316,9 +319,104 @@ async fn rejects_oversized_and_ambiguous_http_framing() {
             .write_all(format!("POST / HTTP/1.1\r\n{headers}\r\n\r\n").as_bytes())
             .await
             .unwrap();
-        server.handle(listener.accept().await.unwrap().0).await;
+        assert!(
+            server
+                .handle(listener.accept().await.unwrap().0)
+                .await
+                .is_none()
+        );
         let mut reply = String::new();
         stream.read_to_string(&mut reply).await.unwrap();
         assert!(reply.starts_with("HTTP/1.1 400"));
     }
+}
+
+#[tokio::test]
+async fn full_queue_rejects_only_new_events_and_keeps_them_retryable() {
+    let (server, backend) = fixture(Slack::local_fixture(String::new()), json!({}));
+    let payload = message();
+    let headers = slack_headers(&payload, unix_now());
+    let queue = server.pending.acquire_many(MAX_PENDING as u32).await;
+    request(&server, headers.clone(), &payload, 503).await;
+    assert!(server.seen.lock().unwrap().is_empty());
+    let challenge = json!({"type":"url_verification","challenge":"abc"});
+    let challenge_headers = slack_headers(&challenge, unix_now());
+    request(&server, challenge_headers, &challenge, 200).await;
+
+    drop(queue);
+    request(&server, headers.clone(), &payload, 200).await;
+    assert_eq!(event_from(backend)["id"], "slack:Ev123");
+    assert_eq!(server.pending.available_permits(), MAX_PENDING);
+
+    // A redelivery of an accepted event needs no queue place.
+    let _queue = server.pending.acquire_many(MAX_PENDING as u32).await;
+    request(&server, headers, &payload, 200).await;
+}
+
+#[tokio::test]
+async fn queued_events_do_not_stop_intake_and_finish_after_stop() {
+    let (url, _) = http_server(Vec::new());
+    let server = Server::new(
+        "127.0.0.1:0".parse().unwrap(),
+        Slack::local_fixture(String::new()),
+        BackendClient::new(
+            BackendConfig {
+                url: Some(url),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let client = reqwest::Client::new();
+    let post = async |body: &Value| {
+        let request = client.post(&url).headers(slack_headers(body, unix_now()));
+        request.json(body).send().await.unwrap().status().as_u16()
+    };
+    let slot = server.slots.acquire().await.unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let clients = async {
+        let mut body = message();
+        for id in 0..MAX_PENDING {
+            body["event_id"] = json!(format!("Ev{id}"));
+            assert_eq!(post(&body).await, 200);
+        }
+        body["event_id"] = json!("EvExtra");
+        assert_eq!(post(&body).await, 503);
+        let challenge = json!({"type":"url_verification","challenge":"abc"});
+        assert_eq!(post(&challenge).await, 200);
+        assert_eq!(server.pending.available_permits(), 0);
+        stop.send(()).unwrap();
+        drop(slot);
+    };
+    let run = async { tokio::join!(server.run_until(listener, stopped), clients).0 };
+    timeout(Duration::from_secs(20), run)
+        .await
+        .expect("webhook intake stalled")
+        .unwrap();
+    assert_eq!(server.pending.available_permits(), MAX_PENDING);
+}
+
+#[tokio::test]
+async fn dispatch_failure_log_names_the_event_and_cause() {
+    let config = BackendConfig {
+        command: Some(vec!["sh".into(), "-c".into(), "exit 7".into()]),
+        ..Default::default()
+    };
+    let server = Server::new(
+        "127.0.0.1:0".parse().unwrap(),
+        Slack::local_fixture(String::new()),
+        BackendClient::new(config, None).unwrap(),
+    )
+    .unwrap();
+    let payload = message();
+    let headers = slack_headers(&payload, unix_now());
+    let (_, logs) = capture_logs(request(&server, headers, &payload, 200)).await;
+    assert!(logs.contains("webhook backend dispatch failed"), "{logs}");
+    assert!(logs.contains("slack:Ev123"), "{logs}");
+    assert!(logs.contains("exit status: 7"), "{logs}");
+    assert!(!logs.contains("hello"), "{logs}");
 }
