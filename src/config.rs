@@ -12,8 +12,25 @@ const MISSING_BACKEND: &str = "missing required section [backend]";
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
-    pub telegram: TelegramConfig,
+    pub telegram: Option<TelegramConfig>,
+    pub discord: Option<DiscordConfig>,
+    pub slack: Option<SlackConfig>,
     backend: Option<BackendConfig>,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct DiscordConfig {
+    pub listen: std::net::SocketAddr,
+    pub public_key: String,
+}
+
+#[derive(Debug, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct SlackConfig {
+    pub listen: std::net::SocketAddr,
+    pub signing_secret_env: String,
+    pub token_env: String,
 }
 
 /// Telegram update kinds that carry a message object.
@@ -242,19 +259,26 @@ fn describe_section_error(
 }
 
 fn describe_schema_error(table: &toml::Table) -> Option<String> {
-    for key in table.keys() {
-        if !matches!(key.as_str(), "telegram" | "backend") {
-            return Some(format!("unknown key '{}'", sanitize_key(key)));
+    const DISCORD_KEYS: &[(&str, KeyType)] =
+        &[("listen", KeyType::String), ("public_key", KeyType::String)];
+    const SLACK_KEYS: &[(&str, KeyType)] = &[
+        ("listen", KeyType::String),
+        ("signing_secret_env", KeyType::String),
+        ("token_env", KeyType::String),
+    ];
+    for (section, value) in table {
+        let keys = match section.as_str() {
+            "telegram" => TELEGRAM_KEYS,
+            "discord" => DISCORD_KEYS,
+            "slack" => SLACK_KEYS,
+            "backend" => BACKEND_KEYS,
+            _ => return Some(format!("unknown key '{}'", sanitize_key(section))),
+        };
+        if let Some(error) = describe_section_error(section, value, keys) {
+            return Some(error);
         }
     }
-    let Some(telegram) = table.get("telegram") else {
-        return Some("missing required section [telegram]".to_owned());
-    };
-    describe_section_error("telegram", telegram, TELEGRAM_KEYS).or_else(|| {
-        table
-            .get("backend")
-            .and_then(|backend| describe_section_error("backend", backend, BACKEND_KEYS))
-    })
+    None
 }
 
 fn parse_config_str(content: &str, display_path: &Path) -> Result<Config> {
@@ -265,7 +289,7 @@ fn parse_config_str(content: &str, display_path: &Path) -> Result<Config> {
     })?;
 
     // Stage 2: decode into the strict schema, reporting only key paths, types, and line numbers.
-    toml::from_str(content).map_err(|error| {
+    let config: Config = toml::from_str(content).map_err(|error| {
         let location = format_span_line(content, error.span());
         match describe_schema_error(&table) {
             Some(detail) => {
@@ -276,7 +300,21 @@ fn parse_config_str(content: &str, display_path: &Path) -> Result<Config> {
             }
             None => anyhow::anyhow!("invalid TOML config {}{location}", display_path.display()),
         }
-    })
+    })?;
+    let count = [
+        config.telegram.is_some(),
+        config.discord.is_some(),
+        config.slack.is_some(),
+    ]
+    .into_iter()
+    .filter(|v| *v)
+    .count();
+    ensure!(
+        count == 1,
+        "invalid TOML config {}: specify exactly one of [telegram], [discord], [slack]",
+        display_path.display()
+    );
+    Ok(config)
 }
 
 impl Config {
@@ -287,9 +325,9 @@ impl Config {
     }
 
     /// Splits the config into both sections for commands that need a backend.
-    pub fn into_gateway_parts(self) -> Result<(TelegramConfig, BackendConfig)> {
-        let backend = self.backend.context(MISSING_BACKEND)?;
-        Ok((self.telegram, backend))
+    pub fn into_gateway_parts(mut self) -> Result<(Self, BackendConfig)> {
+        let backend = self.backend.take().context(MISSING_BACKEND)?;
+        Ok((self, backend))
     }
 }
 
@@ -417,7 +455,7 @@ command = ["python3", "agent.py"]
             ),
             (
                 "[backend]\ncommand = ['sh', 'synthetic-marker']\n",
-                "missing required section [telegram]",
+                "specify exactly one of [telegram]",
             ),
             (
                 "[telegram]\ntoken = 'synthetic-marker'\npoll_timeout_seconds = 'synthetic-marker'\n[backend]\ncommand = ['sh']\n",
@@ -445,7 +483,10 @@ command = ["python3", "agent.py"]
     fn backend_section_is_required_only_for_gateway_commands() {
         let config =
             parse_config_str("[telegram]\ntoken = '1:a'\n", Path::new("relaykit.toml")).unwrap();
-        assert_eq!(config.telegram.resolve_token().unwrap(), "1:a");
+        assert_eq!(
+            config.telegram.as_ref().unwrap().resolve_token().unwrap(),
+            "1:a"
+        );
         let error = config.into_gateway_parts().err().unwrap();
         assert_eq!(error.to_string(), MISSING_BACKEND);
     }
@@ -484,7 +525,10 @@ error_reply = "sorry"
             Path::new("relaykit.toml"),
         )
         .unwrap();
-        assert_eq!(config.telegram.update_types, UpdateType::ALL);
+        assert_eq!(
+            config.telegram.as_ref().unwrap().update_types,
+            UpdateType::ALL
+        );
         let (_, backend) = config.into_gateway_parts().unwrap();
         assert_eq!(backend.env["KEY"], "value");
         assert_eq!(backend.max_concurrency, 8);

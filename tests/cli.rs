@@ -480,33 +480,64 @@ fn no_paramfile_flag_and_variable_keep_file_values_literal() {
 fn stops_cleanly_and_reports_the_signal() {
     use std::io::{BufRead, BufReader};
     let fixture = Fixture::new();
-    fixture.write("[telegram]\ntoken = '1:synthetic-marker'\n[backend]\ncommand = ['true']\n");
-    for signal in ["INT", "TERM"] {
-        let mut child = offline(&mut relaykit())
-            .env("RUST_LOG", "relaykit=info")
-            .args(["gateway", "start-gateway", "--config-file"])
-            .arg(fixture.path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        while !line.contains("gateway started") {
-            line.clear();
-            assert_ne!(stderr.read_line(&mut line).unwrap(), 0);
+    let discord = format!(
+        "[discord]\nlisten='127.0.0.1:0'\npublic_key='{}'",
+        "ff".repeat(32)
+    );
+    for platform in ["[telegram]\ntoken = '1:synthetic-marker'", &discord] {
+        fixture.write(&format!("{platform}\n[backend]\ncommand = ['true']\n"));
+        for signal in ["INT", "TERM"] {
+            let mut child = offline(&mut relaykit())
+                .env("RUST_LOG", "relaykit=info")
+                .args(["gateway", "start-gateway", "--config-file"])
+                .arg(fixture.path())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut stderr = BufReader::new(child.stderr.take().unwrap());
+            let mut line = String::new();
+            while !line.contains("gateway started") {
+                line.clear();
+                assert_ne!(stderr.read_line(&mut line).unwrap(), 0);
+            }
+            let killed = Command::new("sh")
+                .args(["-c", &format!("kill -{signal} {}", child.id())])
+                .status()
+                .unwrap();
+            assert!(killed.success());
+            std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(0));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+                json!({"StoppedBy": format!("SIG{signal}")})
+            );
         }
-        let killed = Command::new("sh")
-            .args(["-c", &format!("kill -{signal} {}", child.id())])
-            .status()
-            .unwrap();
-        assert!(killed.success());
-        std::io::copy(&mut stderr, &mut std::io::sink()).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert_eq!(output.status.code(), Some(0));
-        assert_eq!(
-            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
-            json!({"StoppedBy": format!("SIG{signal}")})
-        );
+    }
+}
+
+#[test]
+fn validates_webhook_frontends_offline_and_rejects_mixed_platforms() {
+    let fixture = Fixture::new();
+    let discord = format!(
+        "[discord]\nlisten='127.0.0.1:8080'\npublic_key='{}'",
+        "ff".repeat(32)
+    );
+    let slack = "[slack]\nlisten='127.0.0.1:8081'\ntoken_env='RELAYKIT_TEST_TOKEN'\nsigning_secret_env='RELAYKIT_TEST_TOKEN'";
+    for (config, code) in [
+        (discord.clone(), 0),
+        (slack.into(), 0),
+        (format!("{discord}\n{slack}"), 254),
+        (discord.replace("127.0.0.1", "0.0.0.0"), 254),
+        (discord.replace(&"ff".repeat(32), "synthetic-marker"), 254),
+        (format!("{slack}\nextra='synthetic-marker'"), 254),
+    ] {
+        fixture.write(&format!(
+            "{config}\n[backend]\ncommand=['missing-backend']\n"
+        ));
+        let result = validate(&fixture.path(), Some("synthetic-marker"), "json");
+        assert_eq!(result.status.code(), Some(code));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("synthetic-marker"));
     }
 }

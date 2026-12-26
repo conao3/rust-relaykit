@@ -61,7 +61,7 @@ struct JsonlTarget {
     command: Vec<String>,
     env: BTreeMap<String, String>,
     inherit_env: bool,
-    withheld_env: Option<String>,
+    withheld_env: Vec<String>,
     cwd: Option<PathBuf>,
 }
 
@@ -130,11 +130,7 @@ impl HttpTarget {
 }
 
 impl JsonlTarget {
-    fn new(
-        command: Vec<String>,
-        config: &BackendConfig,
-        withheld_env: Option<&str>,
-    ) -> Result<Self> {
+    fn new(command: Vec<String>, config: &BackendConfig, withheld_env: &[&str]) -> Result<Self> {
         ensure!(
             config.auth_token_env.is_none() && config.hmac_secret_env.is_none(),
             "backend.auth_token_env and backend.hmac_secret_env require backend.url"
@@ -163,7 +159,7 @@ impl JsonlTarget {
             command,
             env: config.env.clone(),
             inherit_env: config.inherit_env,
-            withheld_env: withheld_env.map(str::to_owned),
+            withheld_env: withheld_env.iter().map(|s| s.to_string()).collect(),
             cwd: config.cwd.clone(),
         })
     }
@@ -195,7 +191,11 @@ fn signature(key: &hmac::Key, timestamp: &str, body: &[u8]) -> String {
 impl BackendClient {
     /// Builds the backend client. `withheld_env` names the bot token variable that a subprocess
     /// must not inherit.
-    pub fn new(mut config: BackendConfig, withheld_env: Option<&str>) -> Result<Self> {
+    pub fn new(config: BackendConfig, withheld_env: Option<&str>) -> Result<Self> {
+        Self::with_secrets(config, withheld_env.as_slice())
+    }
+
+    pub fn with_secrets(mut config: BackendConfig, withheld_env: &[&str]) -> Result<Self> {
         ensure!(
             (1..=MAX_TIMEOUT_SECONDS).contains(&config.timeout_seconds),
             "backend.timeout_seconds must be between 1 and {MAX_TIMEOUT_SECONDS}"
@@ -441,7 +441,7 @@ fn spawn_jsonl_child(target: &JsonlTarget) -> Result<Child> {
         let path: Option<OsString> = env::var_os("PATH");
         cmd.env_clear().envs(path.map(|path| ("PATH", path)));
     }
-    if let Some(name) = &target.withheld_env {
+    for name in &target.withheld_env {
         cmd.env_remove(name);
     }
     cmd.envs(&target.env);

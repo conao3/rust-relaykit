@@ -49,12 +49,12 @@ The name `relaykit` combines `relay` (forwarding chat events and replies across 
 ## Architecture
 
 ```text
-Telegram Bot API
+Telegram Bot API, Discord interactions, or Slack Events API
   -> relaykit gateway start-gateway
   -> normalized JSON event
   -> HTTP or JSONL backend
   -> normalized reply JSON
-  -> Telegram Bot API
+  -> Telegram Bot API, Discord interaction webhook, or Slack Web API
 ```
 
 You can write the backend in any language that accepts HTTP JSON requests, or as a command that reads one JSON line on stdin and writes one JSON reply on stdout.
@@ -136,6 +136,47 @@ relaykit telegram send-message --config-file relaykit.toml --chat-id 123456 --te
 
 `telegram` commands need only the `[telegram]` section; `[backend]` is optional for them.
 
+## Discord and Slack webhooks
+
+Choose exactly one platform section per gateway. Keep the same `[backend]` settings for all platforms. Run `relaykit gateway validate-config` and then `relaykit gateway start-gateway` with the same `--config-file`.
+
+Publish an HTTPS URL through a local reverse proxy. Buffer requests and forward them to the loopback listener as HTTP/1.1 `POST /` with one `Content-Length`, preserving the body bytes and signature headers. The listener accepts up to 16 KiB of headers and 1 MiB of JSON per connection. It checks the signature and a five-minute timestamp window before decoding JSON. Keep the system clock synchronized.
+
+### Discord interactions
+
+Set the application's Interactions Endpoint URL to the public URL. Copy the 64 hexadecimal digits of the application's public key from the developer portal and register a slash command with a string option named `text`.
+
+```toml
+[discord]
+listen = "127.0.0.1:8090"
+public_key = "<application public key>"
+
+[backend]
+url = "http://127.0.0.1:8080/relaykit/events"
+```
+
+The gateway verifies Ed25519 signatures, answers Discord pings, and defers application commands before calling the backend. The event ID is `discord:{interaction_id}`. Both `update_id` and `message.id` contain the interaction ID. The command name supplies the text when the `text` option is absent. The gateway removes the interaction token from `raw`.
+
+A thread's channel ID becomes `chat.thread_id`. The parent channel supplies `chat.id` when available. Replies stay in the interaction's channel or thread. A conflicting thread ID drops the reply, and `reply_to_message_id` has no effect. The gateway edits the deferred response, then sends follow-ups in chunks of up to 2000 UTF-16 code units with mentions disabled. An empty batch clears the deferred response. Allow time for delivery within Discord's 15-minute interaction token lifetime.
+
+### Slack Events API
+
+Install the app with `chat:write` and the history scopes for your message subscriptions. Set the bot token and signing secret in the named environment variables. Use the public URL as the Event Subscriptions Request URL and subscribe to the relevant message events, such as `message.channels` or `message.im`.
+
+```toml
+[slack]
+listen = "127.0.0.1:8091"
+token_env = "SLACK_BOT_TOKEN"
+signing_secret_env = "SLACK_SIGNING_SECRET"
+
+[backend]
+command = ["python3", "agent.py"]
+```
+
+The gateway verifies Slack's HMAC-SHA256 signature, answers URL verification, and relays ordinary message events. Bot messages and messages with a subtype are ignored. The event ID is `slack:{event_id}`, `update_id` is the Slack event ID, and `raw` contains the inner event. The gateway preserves `ts` and `thread_ts` as strings in `message.id` and `chat.thread_id`. For `chat.postMessage`, the first available value among the reply's `thread_id`, the source thread, and `reply_to_message_id` selects the thread root. Omit all three for a channel post. HTTP 429 responses permit two retries with a valid `Retry-After` of up to 60 seconds.
+
+Both webhooks use `update_type: "message"` and restrict replies to the source chat. They acknowledge before backend processing and remember up to 16,384 event IDs for ten minutes in memory. A full cache returns HTTP 503 for new events. Use the event ID for backend deduplication across restarts. A crash can lose acknowledged work. Set `backend.max_concurrency = 1` for serial processing. Higher values can process events from the same thread concurrently.
+
 ## Configuration
 
 Unknown sections and keys are rejected (`deny_unknown_fields`) so typos such as `allowed_chat` fail closed instead of silently widening access. Config diagnostics report key paths, expected types, and line numbers without printing raw values.
@@ -166,7 +207,7 @@ Unknown sections and keys are rejected (`deny_unknown_fields`) so typos such as 
 | `backend.max_concurrency` | `integer` | `1` | Events processed at the same time, from `1` through `64`. |
 | `backend.error_reply` | `string` (optional) | unset | Text sent to the source chat when the backend fails or times out. |
 
-The variable named by `telegram.token_env` is never inherited by `backend.command`. To pass it on deliberately, set it in `backend.env`.
+`backend.command` does not inherit the variables named by `telegram.token_env`, `slack.token_env`, or `slack.signing_secret_env`. Explicit `backend.env` entries take precedence.
 
 ## CLI
 
@@ -228,6 +269,8 @@ The CLI uses the AWS CLI grammar: `relaykit [global options] <command> <subcomma
 ```
 
 - `version` is the protocol version. New properties can appear within version 1, so ignore properties you don't know.
+For Telegram events, the following rules apply. For other platforms, see [Discord and Slack webhooks](#discord-and-slack-webhooks).
+
 - `id` is unique per event: `telegram:{chat_id}:{message_id}`, with `:edit:{update_id}` appended for edits. Use it as an idempotency key.
 - `update_type` is one of the `telegram.update_types` values. `sender` is `null` for channel posts.
 - `raw` preserves the original Telegram message JSON object untouched (including fields such as `entities`, `photo`, and `reply_to_message`).
@@ -261,7 +304,7 @@ With `backend.hmac_secret_env`, each HTTP request carries two headers:
 
 Recompute the signature over the raw body, compare it in constant time, and reject old timestamps.
 
-### Delivery and routing
+### Telegram delivery and routing
 
 - Replies default to the source event's `chat.id` and `chat.thread_id`. If a reply specifies a different `chat_id`, the source topic isn't inherited; set `thread_id` explicitly to target a forum topic in that chat. `thread_id` and `reply_to_message_id` must be positive 64-bit integers. `telegram.allowed_chats` filters incoming updates only; `telegram.allowed_reply_chats` controls replies to other chats.
 - Replies longer than 4096 UTF-16 code units are split at the last newline in each window, then the last whitespace, then a character boundary. Only the first part carries `reply_to_message_id`.

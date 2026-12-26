@@ -5,15 +5,39 @@
   "description": "Event sent to a backend. Consumers must ignore properties they do not know.",
   "type": "object",
   "required": ["version", "id", "platform", "update_id", "update_type", "chat", "sender", "message", "raw"],
+  "oneOf": [
+    {
+      "properties": {
+        "platform": { "const": "telegram" },
+        "id": { "pattern": "^telegram:-?[0-9]+:-?[0-9]+(:edit:-?[0-9]+)?$" },
+        "update_id": { "pattern": "^-?[0-9]+$" }
+      }
+    },
+    {
+      "properties": {
+        "platform": { "const": "discord" },
+        "id": { "pattern": "^discord:[0-9]+$" },
+        "update_id": { "pattern": "^[0-9]+$" },
+        "update_type": { "const": "message" }
+      }
+    },
+    {
+      "properties": {
+        "platform": { "const": "slack" },
+        "id": { "pattern": "^slack:[A-Za-z0-9]+$" },
+        "update_id": { "pattern": "^[A-Za-z0-9]+$" },
+        "update_type": { "const": "message" }
+      }
+    }
+  ],
   "properties": {
     "version": { "const": 1 },
     "id": {
       "description": "Unique event ID, suitable as an idempotency key.",
-      "type": "string",
-      "pattern": "^telegram:-?[0-9]+:-?[0-9]+(:edit:-?[0-9]+)?$"
+      "type": "string"
     },
-    "platform": { "const": "telegram" },
-    "update_id": { "type": "string", "pattern": "^-?[0-9]+$" },
+    "platform": { "type": "string" },
+    "update_id": { "type": "string" },
     "update_type": { "enum": ["message", "edited_message", "channel_post", "edited_channel_post"] },
     "chat": {
       "type": "object",
@@ -45,6 +69,6 @@
         "timestamp": { "description": "Unix time of the message, or of the edit.", "type": ["integer", "null"] }
       }
     },
-    "raw": { "description": "Original Telegram message object.", "type": "object" }
+    "raw": { "description": "Telegram message, Slack event, or Discord interaction without its token.", "type": "object" }
   }
 }

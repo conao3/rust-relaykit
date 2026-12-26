@@ -1,0 +1,265 @@
+//! One signed POST per connection from a local TLS reverse proxy.
+use crate::{
+    backend::BackendClient,
+    protocol::{RelayEvent, RelayReply},
+    state::unix_now,
+};
+use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
+use reqwest::header::HeaderMap;
+use serde_json::Value;
+use std::{collections::HashMap, net::SocketAddr, sync::Mutex, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::Semaphore,
+    time::timeout,
+};
+use tracing::warn;
+
+const MAX_BODY: usize = 1024 * 1024;
+const MAX_HEADERS: u64 = 16 * 1024;
+const MAX_CONNECTIONS: usize = 128;
+const FRESHNESS: u64 = 300;
+const MAX_SEEN: usize = 16_384;
+
+pub trait Frontend {
+    type Route;
+    fn verify(&self, headers: &HeaderMap, body: &[u8]) -> Option<()>;
+    fn decode(&self, payload: Value) -> Option<Incoming<Self::Route>>;
+    async fn send(
+        &self,
+        client: &reqwest::Client,
+        route: Self::Route,
+        event: &RelayEvent,
+        replies: Vec<RelayReply>,
+    ) -> Result<()>;
+}
+
+pub struct Incoming<R> {
+    pub ack: Value,
+    pub delivery: Option<(RelayEvent, R)>,
+}
+
+pub fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if s.len() != 2 * N || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0; N];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+pub fn timestamp<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let ts = headers.get(name)?.to_str().ok()?;
+    (unix_now().abs_diff(ts.parse().ok()?) <= FRESHNESS).then_some(ts)
+}
+
+enum Claim {
+    New,
+    Duplicate,
+    Full,
+}
+
+pub struct Server<F> {
+    address: SocketAddr,
+    frontend: F,
+    pub backend: BackendClient,
+    client: reqwest::Client,
+    slots: Semaphore,
+    seen: Mutex<HashMap<String, i64>>,
+}
+
+impl<F: Frontend> Server<F> {
+    pub fn new(address: SocketAddr, frontend: F, backend: BackendClient) -> Result<Self> {
+        ensure!(
+            address.ip().is_loopback(),
+            "listen must be a loopback address"
+        );
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .build()?;
+        Ok(Self {
+            address,
+            frontend,
+            slots: Semaphore::new(backend.max_concurrency()),
+            backend,
+            client,
+            seen: Mutex::default(),
+        })
+    }
+
+    pub async fn run(self) -> Result<&'static str> {
+        let listener = TcpListener::bind(self.address)
+            .await
+            .context("failed to bind webhook listener")?;
+        let mut active = FuturesUnordered::new();
+        #[cfg(unix)]
+        let stop = {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
+            async move {
+                tokio::select! {
+                    _ = term.recv() => "SIGTERM",
+                    _ = interrupt.recv() => "SIGINT",
+                }
+            }
+        };
+        #[cfg(not(unix))]
+        let stop = async {
+            let _ = tokio::signal::ctrl_c().await;
+            "SIGINT"
+        };
+        tracing::info!(listen = %listener.local_addr()?, "webhook gateway started");
+        tokio::pin!(stop);
+        let signal = loop {
+            tokio::select! {
+                signal = &mut stop => break signal,
+                result = listener.accept(), if active.len() < MAX_CONNECTIONS => {
+                    active.push(self.handle(result?.0));
+                }
+                _ = active.next(), if !active.is_empty() => {}
+            }
+        };
+        while active.next().await.is_some() {}
+        Ok(signal)
+    }
+
+    async fn handle(&self, mut stream: TcpStream) {
+        let Ok(Some((event, route))) =
+            timeout(Duration::from_secs(3), self.receive(&mut stream)).await
+        else {
+            return;
+        };
+        drop(stream);
+        let Ok(_permit) = self.slots.acquire().await else {
+            return;
+        };
+        let mut replies = match self.backend.dispatch(&event).await {
+            Ok(batch) => batch.messages,
+            Err(_) => {
+                warn!("webhook backend dispatch failed");
+                self.backend
+                    .error_reply()
+                    .map(|text| RelayReply {
+                        text: text.into(),
+                        ..Default::default()
+                    })
+                    .into_iter()
+                    .collect()
+            }
+        };
+        replies.retain(|r| {
+            !r.text.trim().is_empty() && r.chat_id.as_ref().is_none_or(|id| *id == event.chat.id)
+        });
+        if let Err(error) = self
+            .frontend
+            .send(&self.client, route, &event, replies)
+            .await
+        {
+            warn!(%error, "webhook reply failed");
+        }
+    }
+
+    fn claim(&self, id: &str) -> Claim {
+        let now = unix_now();
+        let mut seen = self.seen.lock().unwrap();
+        if seen.get(id).is_some_and(|until| *until >= now) {
+            return Claim::Duplicate;
+        }
+        if seen.len() >= MAX_SEEN {
+            seen.retain(|_, until| *until >= now);
+            if seen.len() >= MAX_SEEN {
+                return Claim::Full;
+            }
+        }
+        // A future-dated request can remain valid for twice the clock skew.
+        seen.insert(id.to_owned(), now + 2 * FRESHNESS as i64);
+        Claim::New
+    }
+
+    async fn receive(&self, stream: &mut TcpStream) -> Option<(RelayEvent, F::Route)> {
+        let Some((headers, body)) = read_post(stream).await else {
+            respond(stream, "400 Bad Request", "{}").await;
+            return None;
+        };
+        if self.frontend.verify(&headers, &body).is_none() {
+            respond(stream, "401 Unauthorized", "{}").await;
+            return None;
+        }
+        let Some(mut incoming) = serde_json::from_slice(&body)
+            .ok()
+            .and_then(|p| self.frontend.decode(p))
+        else {
+            respond(stream, "400 Bad Request", "{}").await;
+            return None;
+        };
+        if let Some((event, _)) = &incoming.delivery {
+            match self.claim(&event.id) {
+                Claim::New => {}
+                Claim::Duplicate => incoming.delivery = None,
+                Claim::Full => {
+                    respond(stream, "503 Service Unavailable", "{}").await;
+                    return None;
+                }
+            }
+        }
+        respond(stream, "200 OK", &incoming.ack.to_string()).await;
+        incoming.delivery
+    }
+}
+
+async fn respond(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+}
+
+// The proxy must buffer requests and supply a single Content-Length.
+async fn read_post(stream: &mut TcpStream) -> Option<(HeaderMap, Vec<u8>)> {
+    let mut reader = BufReader::new(stream);
+    let mut head = (&mut reader).take(MAX_HEADERS);
+    let mut line = String::new();
+    head.read_line(&mut line).await.ok()?;
+    if line != "POST / HTTP/1.1\r\n" {
+        return None;
+    }
+    let mut headers = HeaderMap::new();
+    loop {
+        line.clear();
+        head.read_line(&mut line).await.ok()?;
+        if line == "\r\n" {
+            break;
+        }
+        let (key, value) = line.strip_suffix("\r\n")?.split_once(':')?;
+        let key = reqwest::header::HeaderName::from_bytes(key.as_bytes()).ok()?;
+        if headers.insert(key, value.trim().parse().ok()?).is_some() {
+            return None;
+        }
+    }
+    if headers.contains_key("transfer-encoding") {
+        return None;
+    }
+    let len = headers
+        .get("content-length")?
+        .to_str()
+        .ok()?
+        .parse::<usize>()
+        .ok()?;
+    if len > MAX_BODY {
+        return None;
+    }
+    let mut body = vec![0; len];
+    reader.read_exact(&mut body).await.ok()?;
+    Some((headers, body))
+}
+
+#[cfg(test)]
+mod tests;

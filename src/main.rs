@@ -2,15 +2,18 @@ mod backend;
 mod config;
 #[cfg(test)]
 mod conformance;
+mod discord;
 mod error;
 mod grammar;
 mod output;
 mod protocol;
 mod serve;
+mod slack;
 mod state;
 mod telegram;
 #[cfg(test)]
 mod test_support;
+mod webhook;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use serde::Serialize;
@@ -62,7 +65,7 @@ pub(crate) enum Command {
 
 #[derive(Subcommand)]
 pub(crate) enum GatewayCommand {
-    /// Poll Telegram updates, post each normalized event to the backend, and send its replies until interrupted
+    /// Receive platform events, post each normalized event to the backend, and send its replies until interrupted
     #[command(name = "start-gateway")]
     Start(ConfigFileArgs),
     /// Validate configuration and report the backend transport without contacting either service
@@ -165,19 +168,82 @@ fn load(config_file: &Path) -> Result<Config> {
 }
 
 fn load_telegram(config_file: &Path) -> Result<TelegramClient> {
-    TelegramClient::from_config(&load(config_file)?.telegram).map_err(target_error)
+    TelegramClient::from_config(
+        &load(config_file)?
+            .telegram
+            .ok_or_else(|| target("missing [telegram]"))?,
+    )
+    .map_err(target_error)
 }
 
-fn load_gateway(config_file: &Path) -> Result<Gateway> {
-    let (telegram, backend) = load(config_file)?
+enum Service {
+    Telegram(Box<Gateway>),
+    Discord(webhook::Server<discord::Discord>),
+    Slack(webhook::Server<slack::Slack>),
+}
+
+impl Service {
+    fn backend(&self) -> &BackendClient {
+        match self {
+            Self::Telegram(g) => &g.backend,
+            Self::Discord(g) => &g.backend,
+            Self::Slack(g) => &g.backend,
+        }
+    }
+
+    async fn run(self) -> Result<&'static str> {
+        match self {
+            Self::Telegram(g) => {
+                let offset = g.policy.load_offset().map_err(target_error)?;
+                serve::run(*g, offset).await
+            }
+            Self::Discord(g) => g.run().await,
+            Self::Slack(g) => g.run().await,
+        }
+        .map_err(|error| {
+            if error.downcast_ref::<TelegramError>().is_some() {
+                target_error(error)
+            } else {
+                other(format!("{error:#}"))
+            }
+        })
+    }
+}
+
+fn load_gateway(config_file: &Path) -> Result<Service> {
+    let (config, backend) = load(config_file)?
         .into_gateway_parts()
         .map_err(target_error)?;
-    Ok(Gateway {
+    if let Some(d) = config.discord {
+        return Ok(Service::Discord(
+            webhook::Server::new(
+                d.listen,
+                discord::Discord::new(&d.public_key).map_err(target_error)?,
+                BackendClient::new(backend, None).map_err(target_error)?,
+            )
+            .map_err(target_error)?,
+        ));
+    }
+    if let Some(s) = config.slack {
+        return Ok(Service::Slack(
+            webhook::Server::new(
+                s.listen,
+                slack::Slack::new(&s).map_err(target_error)?,
+                BackendClient::with_secrets(backend, &[&s.token_env, &s.signing_secret_env])
+                    .map_err(target_error)?,
+            )
+            .map_err(target_error)?,
+        ));
+    }
+    let telegram = config
+        .telegram
+        .ok_or_else(|| target("missing [telegram]"))?;
+    Ok(Service::Telegram(Box::new(Gateway {
         policy: GatewayPolicy::from_config(&telegram).map_err(target_error)?,
         telegram: TelegramClient::from_config(&telegram).map_err(target_error)?,
         backend: BackendClient::new(backend, telegram.token_env.as_deref())
             .map_err(target_error)?,
-    })
+    })))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -248,16 +314,8 @@ fn run() -> Result<()> {
     let (name, value) = match cli.command {
         Command::Gateway(GatewayCommand::Start(args)) => {
             let gateway = load_gateway(&args.config_file)?;
-            let offset = gateway.policy.load_offset().map_err(target_error)?;
-            let signal = runtime()?
-                .block_on(serve::run(gateway, offset))
-                .map_err(|error| {
-                    if error.downcast_ref::<TelegramError>().is_some() {
-                        target_error(error)
-                    } else {
-                        other(format!("{error:#}"))
-                    }
-                })?;
+
+            let signal = runtime()?.block_on(gateway.run())?;
             let report = StartGatewayReport { stopped_by: signal };
             ("start-gateway", to_value(&report)?)
         }
@@ -265,7 +323,7 @@ fn run() -> Result<()> {
             let gateway = load_gateway(&args.config_file)?;
             let report = ValidateConfigReport {
                 valid: true,
-                backend: gateway.backend.transport(),
+                backend: gateway.backend().transport(),
             };
             ("validate-config", to_value(&report)?)
         }
