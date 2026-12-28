@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/conao3/rust-relaykit/master/docs/assets/banner.png" alt="relaykit: a language-neutral communication gateway for AI agents" width="880">
+  <img src="docs/assets/banner.png" alt="relaykit: a language-neutral communication gateway for AI agents" width="880">
 </p>
 
 <p align="center"><strong>A language-neutral communication gateway for AI agents</strong></p>
