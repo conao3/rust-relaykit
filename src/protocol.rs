@@ -93,9 +93,9 @@ mod tests {
         jsonschema::draft202012::new(&serde_json::from_str(text).unwrap()).unwrap()
     }
 
-    /// Returns the `json` code blocks of README's protocol section: the event, then the reply.
-    fn readme_examples() -> Vec<Value> {
-        include_str!("../README.md")
+    /// Returns the `json` code blocks of the protocol guide: the event, then the reply.
+    fn protocol_examples() -> Vec<Value> {
+        include_str!("../docs/protocol.md")
             .split_once("## Backend event protocol")
             .unwrap()
             .1
@@ -162,8 +162,8 @@ mod tests {
     }
 
     #[test]
-    fn readme_examples_match_the_schemas() {
-        let examples = readme_examples();
+    fn protocol_examples_match_the_schemas() {
+        let examples = protocol_examples();
         assert_eq!(examples.len(), 2);
         let event = schema(include_str!("../schemas/relay-event.v1.schema.json"));
         let reply = schema(include_str!("../schemas/relay-reply.v1.schema.json"));
